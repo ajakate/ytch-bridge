@@ -88,6 +88,7 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 | `EPG_FILL_HOURS` | `12` | How far ahead to pad the guide with placeholder blocks |
 | `YTDLP_COOKIES` | (empty) | Path to a cookies.txt, if YouTube starts asking to "confirm you're not a bot" |
 | `YTDLP_PLAYER_CLIENT` | (empty) | Override yt-dlp's YouTube client list, e.g. `tv,web_safari` |
+| `YTDLP_FALLBACK_CLIENT` | `web_safari` | Client used to get a fresh link when YouTube refuses one (HTTP 403); the video is retried once before being skipped |
 | `AUTO_UPDATE` | `1` | Update yt-dlp on start and daily when idle (restarts the container if it changed) |
 
 ### Warming (fast channel switching)

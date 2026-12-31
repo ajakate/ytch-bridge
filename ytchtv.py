@@ -27,6 +27,7 @@ import html
 import json
 import logging
 import os
+import re
 import queue
 import signal
 import subprocess
@@ -74,6 +75,8 @@ YT_FORMAT = _env(
 )
 YT_COOKIES = _env("YTDLP_COOKIES", "")
 YT_PLAYER_CLIENT = _env("YTDLP_PLAYER_CLIENT", "")  # e.g. "tv,web_safari"
+# Used to get a fresh link when YouTube refuses the first one (e.g. HTTP 403).
+YT_FALLBACK_CLIENT = _env("YTDLP_FALLBACK_CLIENT", "web_safari")
 
 WARM_MODE = _env("WARM_MODE", "nearby")  # none | nearby | all
 WARM_RADIUS = int(_env("WARM_RADIUS", "2"))
@@ -333,14 +336,16 @@ class Resolver:
                 return hit[1]
         return None
 
-    def get(self, vid, need_seconds=0):
+    def get(self, vid, need_seconds=0, client=None):
+        """Return ffmpeg inputs for a video. client= forces a fresh lookup with
+        that yt-dlp player client (used after YouTube refuses a cached link)."""
         while True:
             with self.lock:
-                hit = self.cache.get(vid)
+                hit = None if client else self.cache.get(vid)
                 if hit and hit[0] - time.time() > need_seconds + 120:
                     self.stats["hits"] += 1
                     return hit[1]
-                if self.failed.get(vid, 0) > time.time():
+                if not client and self.failed.get(vid, 0) > time.time():
                     raise ResolveError(self.errors.get(vid, "recently failed"))
                 ev = self.inflight.get(vid)
                 if ev is None:
@@ -356,12 +361,13 @@ class Resolver:
                 self.stats["misses"] += 1
                 t0 = time.time()
                 with self.sem:
-                    inputs = self._extract(vid)
+                    inputs = self._extract(vid, client)
                 exp = min(self._expiry(i["url"]) for i in inputs)
                 with self.lock:
                     self.cache[vid] = (exp, inputs)
                     self.failed.pop(vid, None)
-                log.info("resolved %s in %.1fs", vid, time.time() - t0)
+                log.info("resolved %s in %.1fs%s", vid, time.time() - t0,
+                         f" (client {client})" if client else "")
                 return inputs
             except Exception as e:  # noqa: BLE001
                 msg = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
@@ -389,7 +395,7 @@ class Resolver:
                 del self.failed[k]
                 self.errors.pop(k, None)
 
-    def _extract(self, vid):
+    def _extract(self, vid, client=None):
         opts = {
             "quiet": True,
             "no_warnings": True,
@@ -401,8 +407,9 @@ class Resolver:
         }
         if YT_COOKIES:
             opts["cookiefile"] = YT_COOKIES
-        if YT_PLAYER_CLIENT:
-            opts["extractor_args"] = {"youtube": {"player_client": YT_PLAYER_CLIENT.split(",")}}
+        clients = client or YT_PLAYER_CLIENT
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients.split(",")}}
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
         if info.get("is_live"):
@@ -529,9 +536,12 @@ class Session(threading.Thread):
         self.proc = None
         self.played = set()       # schedule starts already aired in this session
         self.skip = set()         # video ids that failed in this session
+        self.retried = set()      # video ids already retried with a fallback link
         self.now_playing = None
         self.started = time.time()
         self.bytes_out = 0
+        self.seg_bytes = 0
+        self.seg_failed_early = False
 
     # ---- viewers ----
     def subscribe(self):
@@ -642,11 +652,23 @@ class Session(threading.Thread):
                 emitted = self._run_ffmpeg(
                     build_video_cmd(inputs, start_at, ts_offset, remaining, burst), remaining, ts_offset,
                     burst)
-                burst = 0.0
-                if emitted < min(5.0, remaining - 1):
-                    # Died almost immediately: URL may be stale or blocked.
+                if self.seg_bytes:
+                    burst = 0.0
+                if self.seg_failed_early and not self.stop_evt.is_set() \
+                        and not self._idle_expired():
+                    # Died almost immediately: YouTube refused the link (often 403).
                     self.mgr.resolver.invalidate(e["id"])
-                    self.skip.add(e["id"])
+                    if e["id"] not in self.retried and YT_FALLBACK_CLIENT:
+                        self.retried.add(e["id"])
+                        try:
+                            self.mgr.resolver.get(e["id"], need_seconds=remaining,
+                                                  client=YT_FALLBACK_CLIENT)
+                            self.played.discard(e["start"])   # replay it, re-synced to now
+                            log.info("ch%d: retrying %s with a fresh link", self.num, e["id"])
+                        except ResolveError:
+                            self.skip.add(e["id"])
+                    else:
+                        self.skip.add(e["id"])
                 # small gap so the last AAC frame never overlaps the next segment
                 ts_offset += max(emitted, 0.5) + 0.05
         finally:
@@ -673,10 +695,12 @@ class Session(threading.Thread):
         def drain(p=self.proc):
             for line in iter(p.stderr.readline, b""):
                 err_tail.append(line.decode("utf-8", "replace").strip())
-        threading.Thread(target=drain, daemon=True).start()
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
 
         fd = self.proc.stdout.fileno()
         pending = b""
+        self.seg_bytes = 0
         while True:
             try:
                 data = os.read(fd, READ_SIZE)
@@ -687,18 +711,24 @@ class Session(threading.Thread):
             pending += data
             usable = len(pending) - (len(pending) % TS_PACKET)
             if usable:
+                self.seg_bytes += usable
                 self._broadcast(pending[:usable])
                 pending = pending[usable:]
             if self.stop_evt.is_set() or self._idle_expired():
                 self._kill()
                 break
         rc = self.proc.wait()
+        drainer.join(timeout=2)
         self.proc = None
         elapsed = time.time() - t0
+        self.seg_failed_early = rc != 0 and (self.seg_bytes == 0 or elapsed < 3)
+        if rc != 0 and err_tail and not self.stop_evt.is_set() and not self._idle_expired():
+            msg = " | ".join(dict.fromkeys(re.sub(r"https?://\S+", "<url>", l) for l in err_tail))
+            log.warning("ch%d: ffmpeg exited %s: %s", self.num, rc, msg[:500])
+        if self.seg_bytes == 0:
+            return 0.0
         if rc == 0:
             return planned
-        if err_tail and not self.stop_evt.is_set() and not self._idle_expired():
-            log.warning("ch%d: ffmpeg exited %s: %s", self.num, rc, " | ".join(err_tail))
         # ffmpeg is rate limited, so it can't have emitted more than this:
         return min(planned, elapsed + burst + 1.0)
 
