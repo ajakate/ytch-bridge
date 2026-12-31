@@ -100,7 +100,7 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 TS_PACKET = 188
 READ_SIZE = TS_PACKET * 64          # ~12 KB reads keep latency low
 RING_BYTES = 1024 * 1024            # ~4-5 s of recent stream for new joiners
-CLIENT_QUEUE = 1024                 # chunks buffered per client before drop
+CLIENT_QUEUE = 4096                 # chunks buffered per client before drop
 
 log = logging.getLogger("ytch")
 
@@ -391,18 +391,18 @@ class Resolver:
                 return hit[1]
         return None
 
-    def get(self, vid, need_seconds=0, client=None, background=False):
+    def get(self, vid, need_seconds=0, client=None, background=False, fresh=False):
         """Return ffmpeg inputs for a video. client= forces a fresh lookup with
         that yt-dlp player client (used after YouTube refuses a cached link).
         background=True lookups (warming) queue behind each other; lookups for
         a viewer who is waiting skip that queue."""
         while True:
             with self.lock:
-                hit = None if client else self.cache.get(vid)
+                hit = None if (client or fresh) else self.cache.get(vid)
                 if hit and hit[0] - time.time() > need_seconds + 120:
                     self.stats["hits"] += 1
                     return hit[1]
-                if not client and self.failed.get(vid, 0) > time.time():
+                if not (client or fresh) and self.failed.get(vid, 0) > time.time():
                     raise ResolveError(self.errors.get(vid, "recently failed"))
                 ev = self.inflight.get(vid)
                 if ev is None:
@@ -633,7 +633,7 @@ class Session(threading.Thread):
         self.proc = None
         self.played = set()       # schedule starts already aired in this session
         self.skip = set()         # video ids that failed in this session
-        self.retried = set()      # video ids already retried with a fallback link
+        self.retries = {}         # video id -> refused-link retries so far
         self.now_playing = None
         self.started = time.time()
         self.bytes_out = 0
@@ -644,11 +644,10 @@ class Session(threading.Thread):
     def subscribe(self):
         c = Client()
         with self.lock:
-            for chunk in self.ring:
-                try:
-                    c.q.put_nowait(chunk)
-                except queue.Full:
-                    break
+            if self.ring:
+                # Hand over the recent buffer as one piece (it can be hundreds
+                # of tiny reads, which would overflow a fresh viewer's queue).
+                c.q.put_nowait(b"".join(self.ring))
             self.clients.add(c)
         return c
 
@@ -763,11 +762,19 @@ class Session(threading.Thread):
                         and not self._idle_expired():
                     # Died almost immediately: YouTube refused the link (often 403).
                     self.mgr.resolver.invalidate(e["id"])
-                    if e["id"] not in self.retried and YT_FALLBACK_CLIENT:
-                        self.retried.add(e["id"])
+                    n = self.retries.get(e["id"], 0)
+                    if n < 2:
+                        self.retries[e["id"]] = n + 1
                         try:
-                            self.mgr.resolver.get(e["id"], need_seconds=remaining,
-                                                  client=YT_FALLBACK_CLIENT)
+                            if n == 0:
+                                # A brand-new link usually works; if the normal client
+                                # can't give one, get() falls back to YT_FALLBACK_CLIENT.
+                                self.mgr.resolver.get(e["id"], need_seconds=remaining, fresh=True)
+                            elif YT_FALLBACK_CLIENT:
+                                self.mgr.resolver.get(e["id"], need_seconds=remaining,
+                                                      client=YT_FALLBACK_CLIENT)
+                            else:
+                                raise ResolveError("no fallback client")
                             self.played.discard(e["start"])   # replay it, re-synced to now
                             log.info("ch%d: retrying %s with a fresh link", self.num, e["id"])
                         except ResolveError:
