@@ -60,7 +60,12 @@ LIST_REFRESH = int(_env("LIST_REFRESH_SECONDS", "600"))
 
 ENCODER = _env("ENCODER", "libx264")  # libx264 | vaapi
 VAAPI_DEVICE = _env("VAAPI_DEVICE", "/dev/dri/renderD128")
-VAAPI_LOW_POWER = _env("VAAPI_LOW_POWER", "0") == "1"   # Intel "LP" encoder (EncSliceLP)
+# VA-API tuning. "auto" lets the startup self-test pick what works on this GPU.
+VAAPI_LOW_POWER_SETTING = _env("VAAPI_LOW_POWER", "auto")   # auto | 0 | 1 (Intel "LP" encoder)
+VAAPI_RC_SETTING = _env("VAAPI_RC", "auto")                 # auto | vbr | cqp
+VAAPI_QP = _env("VAAPI_QP", "26")                           # quality for cqp (lower = better)
+VAAPI_LOW_POWER = VAAPI_LOW_POWER_SETTING == "1"
+VAAPI_RC = "cqp" if VAAPI_RC_SETTING == "cqp" else "vbr"
 X264_PRESET = _env("X264_PRESET", "veryfast")
 WIDTH = int(_env("WIDTH", "854"))
 HEIGHT = int(_env("HEIGHT", "480"))
@@ -546,8 +551,12 @@ def _encode_args(ts_offset, duration):
     gop = str(FPS * 2)
     bufsize = f"{int(VIDEO_BITRATE.rstrip('kK')) * 2}k" if VIDEO_BITRATE[-1] in "kK" else VIDEO_BITRATE
     if ENCODER == "vaapi":
-        v = ["-c:v", "h264_vaapi", "-b:v", VIDEO_BITRATE, "-maxrate", VIDEO_BITRATE,
-             "-g", gop, "-bf", "0"]
+        v = ["-c:v", "h264_vaapi", "-g", gop, "-bf", "0"]
+        if VAAPI_RC == "cqp":
+            # Fixed quality: works on Intel low-power encoders without HuC firmware.
+            v += ["-rc_mode", "CQP", "-qp", VAAPI_QP]
+        else:
+            v += ["-b:v", VIDEO_BITRATE, "-maxrate", VIDEO_BITRATE]
         if VAAPI_LOW_POWER:
             v += ["-low_power", "1"]
     else:
@@ -596,26 +605,39 @@ def build_video_cmd(inputs, start_at, ts_offset, duration, burst=0.0):
     return cmd + _encode_args(ts_offset, duration)
 
 
-def check_encoder():
-    """Try a 2-second test encode. If hardware encoding doesn't work, log why
-    and fall back to software so channels never come up black."""
-    global ENCODER
-    if ENCODER != "vaapi":
-        return
+def _try_encode():
     cmd = build_slate_cmd("test", 0, 2)
     cmd[cmd.index("pipe:1")] = "-"
     try:
-        r = subprocess.run(cmd + [], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                           timeout=30)
-        ok, err = r.returncode == 0, r.stderr.decode("utf-8", "replace").strip()
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        return r.returncode == 0, r.stderr.decode("utf-8", "replace").strip()
     except (OSError, subprocess.TimeoutExpired) as e:
-        ok, err = False, str(e)
-    if ok:
-        log.info("hardware encoding (VA-API%s) works", ", low power" if VAAPI_LOW_POWER else "")
+        return False, str(e)
+
+
+def check_encoder():
+    """With ENCODER=vaapi, try each workable hardware setup with a 2-second
+    test encode and keep the first that works. If none does, log why and fall
+    back to software so channels never come up black."""
+    global ENCODER, VAAPI_LOW_POWER, VAAPI_RC
+    if ENCODER != "vaapi":
         return
-    last = " | ".join(err.splitlines()[-4:])[:400] or "unknown error"
-    log.warning("hardware encoding failed, falling back to libx264: %s", last)
-    log.warning("tips: try VAAPI_LOW_POWER=1, or LIBVA_DRIVER_NAME=i965 (or iHD)")
+    lps = [VAAPI_LOW_POWER_SETTING == "1"] if VAAPI_LOW_POWER_SETTING in ("0", "1") else [False, True]
+    rcs = [VAAPI_RC_SETTING] if VAAPI_RC_SETTING in ("vbr", "cqp") else ["vbr", "cqp"]
+    errors = []
+    for rc in rcs:
+        for lp in lps:
+            VAAPI_LOW_POWER, VAAPI_RC = lp, rc
+            ok, err = _try_encode()
+            label = f"{'low power' if lp else 'normal'} mode, {rc}"
+            if ok:
+                log.info("hardware encoding (VA-API, %s) works", label)
+                return
+            last = (err.splitlines() or ["unknown error"])[-1][:200]
+            errors.append(f"{label}: {last}")
+    for e in errors:
+        log.warning("VA-API test failed (%s)", e)
+    log.warning("hardware encoding unavailable, falling back to libx264")
     ENCODER = "libx264"
 
 
