@@ -345,7 +345,8 @@ class Resolver:
         self.inflight = {}    # vid -> threading.Event
         self.failed = {}      # vid -> retry_after
         self.errors = {}      # vid -> message
-        self.sem = threading.Semaphore(2)  # be gentle with YouTube
+        self.sem = threading.Semaphore(2)     # background warming: be gentle with YouTube
+        self.fg_sem = threading.Semaphore(3)  # viewers waiting: separate, so they never queue behind warming
         self.ydl_pool = {}
         self.stats = {"hits": 0, "misses": 0, "failures": 0}
 
@@ -373,9 +374,11 @@ class Resolver:
                 return hit[1]
         return None
 
-    def get(self, vid, need_seconds=0, client=None):
+    def get(self, vid, need_seconds=0, client=None, background=False):
         """Return ffmpeg inputs for a video. client= forces a fresh lookup with
-        that yt-dlp player client (used after YouTube refuses a cached link)."""
+        that yt-dlp player client (used after YouTube refuses a cached link).
+        background=True lookups (warming) queue behind each other; lookups for
+        a viewer who is waiting skip that queue."""
         while True:
             with self.lock:
                 hit = None if client else self.cache.get(vid)
@@ -397,7 +400,7 @@ class Resolver:
             try:
                 self.stats["misses"] += 1
                 t0 = time.time()
-                with self.sem:
+                with (self.sem if background else self.fg_sem):
                     try:
                         inputs = self._extract(vid, client)
                     except Exception as first:  # noqa: BLE001
@@ -700,7 +703,7 @@ class Session(threading.Thread):
         for e in self.mgr.schedule.entries(self.num):
             if e["start"] > after_start and e["id"] not in self.skip \
                     and not self.mgr.resolver.is_failed(e["id"]):
-                self.mgr.warm_async(e["id"], e["duration"])
+                self.mgr.warm_async(e["id"], e["duration"], priority=True)
                 n += 1
                 if n == 2:
                     return
@@ -840,7 +843,8 @@ class Manager:
         self.lock = threading.Lock()
         self.sessions = {}
         self.recent = {}   # num -> last tuned time
-        self.warm_pool = ThreadPoolExecutor(max_workers=2)
+        self.warm_pool = ThreadPoolExecutor(max_workers=2)   # background warming
+        self.next_pool = ThreadPoolExecutor(max_workers=2)   # next video on watched channels
         self.warm_pending = set()
 
     def tune(self, num):
@@ -877,7 +881,9 @@ class Manager:
             return {n: s for n, s in self.sessions.items() if s.is_alive()}
 
     # ---- warming ----
-    def warm_async(self, vid, need_seconds):
+    def warm_async(self, vid, need_seconds, priority=False):
+        """Look a video up in the background. priority=True is for the next
+        video on a channel someone is watching: it skips the warming queue."""
         if self.resolver.cached(vid, need_seconds) or self.resolver.is_failed(vid):
             return
         with self.lock:
@@ -887,13 +893,15 @@ class Manager:
 
         def job():
             try:
-                self.resolver.get(vid, need_seconds)
+                if self.resolver.cached(vid, need_seconds):
+                    return
+                self.resolver.get(vid, need_seconds, background=not priority)
             except ResolveError:
                 pass
             finally:
                 with self.lock:
                     self.warm_pending.discard(vid)
-        self.warm_pool.submit(job)
+        (self.next_pool if priority else self.warm_pool).submit(job)
 
     def warm_targets(self):
         nums = self.schedule.channel_nums()
@@ -916,11 +924,26 @@ class Manager:
             try:
                 self.resolver.prune()
                 t = self.schedule.now()
-                for n in self.warm_targets():
-                    upcoming = [e for e in self.schedule.entries(n)
-                                if e["start"] + e["duration"] > t][:2]
-                    for e in upcoming:   # what's on now, and what's on next
-                        self.warm_async(e["id"], e["start"] + e["duration"] - t)
+                targets = self.warm_targets()
+                # Channels near what you watch first, then the rest.
+                with self.lock:
+                    hot = set(self.sessions) | set(self.recent)
+                nums = self.schedule.channel_nums()
+
+                def closeness(n):
+                    if not hot or n not in nums:
+                        return 0
+                    return min(abs(nums.index(n) - nums.index(h)) for h in hot if h in nums) \
+                        if any(h in nums for h in hot) else 0
+                targets.sort(key=closeness)
+                # Every channel's current video first, then every channel's next one.
+                for slot in (0, 1):
+                    for n in targets:
+                        upcoming = [e for e in self.schedule.entries(n)
+                                    if e["start"] + e["duration"] > t]
+                        if len(upcoming) > slot:
+                            e = upcoming[slot]
+                            self.warm_async(e["id"], e["start"] + e["duration"] - t)
             except Exception as e:  # noqa: BLE001
                 log.warning("warm loop: %s", e)
             time.sleep(45)
