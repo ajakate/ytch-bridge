@@ -60,6 +60,7 @@ LIST_REFRESH = int(_env("LIST_REFRESH_SECONDS", "600"))
 
 ENCODER = _env("ENCODER", "libx264")  # libx264 | vaapi
 VAAPI_DEVICE = _env("VAAPI_DEVICE", "/dev/dri/renderD128")
+VAAPI_LOW_POWER = _env("VAAPI_LOW_POWER", "0") == "1"   # Intel "LP" encoder (EncSliceLP)
 X264_PRESET = _env("X264_PRESET", "veryfast")
 WIDTH = int(_env("WIDTH", "854"))
 HEIGHT = int(_env("HEIGHT", "480"))
@@ -547,6 +548,8 @@ def _encode_args(ts_offset, duration):
     if ENCODER == "vaapi":
         v = ["-c:v", "h264_vaapi", "-b:v", VIDEO_BITRATE, "-maxrate", VIDEO_BITRATE,
              "-g", gop, "-bf", "0"]
+        if VAAPI_LOW_POWER:
+            v += ["-low_power", "1"]
     else:
         v = ["-c:v", "libx264", "-preset", X264_PRESET, "-tune", "zerolatency",
              "-profile:v", "high", "-level", "4.0",
@@ -591,6 +594,29 @@ def build_video_cmd(inputs, start_at, ts_offset, duration, burst=0.0):
     cmd += ["-map", f"{vidx}:v:0", "-map", f"{aidx}:a:0",
             "-vf", _video_filter(), "-af", "aresample=48000:async=1"]
     return cmd + _encode_args(ts_offset, duration)
+
+
+def check_encoder():
+    """Try a 2-second test encode. If hardware encoding doesn't work, log why
+    and fall back to software so channels never come up black."""
+    global ENCODER
+    if ENCODER != "vaapi":
+        return
+    cmd = build_slate_cmd("test", 0, 2)
+    cmd[cmd.index("pipe:1")] = "-"
+    try:
+        r = subprocess.run(cmd + [], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           timeout=30)
+        ok, err = r.returncode == 0, r.stderr.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        ok, err = False, str(e)
+    if ok:
+        log.info("hardware encoding (VA-API%s) works", ", low power" if VAAPI_LOW_POWER else "")
+        return
+    last = " | ".join(err.splitlines()[-4:])[:400] or "unknown error"
+    log.warning("hardware encoding failed, falling back to libx264: %s", last)
+    log.warning("tips: try VAAPI_LOW_POWER=1, or LIBVA_DRIVER_NAME=i965 (or iHD)")
+    ENCODER = "libx264"
 
 
 def build_slate_cmd(text, ts_offset, duration):
@@ -1179,6 +1205,7 @@ def main():
     global MGR
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s %(message)s")
+    check_encoder()
     MGR = Manager()
     for target in (MGR.refresh_loop, MGR.warm_loop):
         threading.Thread(target=target, daemon=True).start()

@@ -79,6 +79,7 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 | `ENCODER` | `libx264` | `libx264` (CPU) or `vaapi` (Intel Quick Sync, needs `/dev/dri`) |
 | `WIDTH` / `HEIGHT` / `FPS` | `854` / `480` / `30` | Output size. Every video is fitted to this with black bars as needed |
 | `VIDEO_BITRATE` / `AUDIO_BITRATE` | `1500k` / `128k` | Stream bitrates (about 0.75 GB per hour of watching) |
+| `VAAPI_LOW_POWER` | `0` | Use Intel's low-power encoder mode (for chips/drivers that only list `EncSliceLP`) |
 | `X264_PRESET` | `veryfast` | Use `superfast` or `ultrafast` if CPU is tight |
 | `WARM_MODE` | `nearby` | `nearby`, `all` or `none` (see below) |
 | `WARM_RADIUS` | `2` | How many channels either side of a watched channel to pre-resolve |
@@ -113,9 +114,11 @@ The i3-6100T's HD 530 graphics can encode H.264 in hardware, which cuts CPU use 
 
 1. Uncomment the `devices:` lines in the compose file.
 2. Set `ENCODER=vaapi`.
-3. Check it with `docker exec ytch-bridge vainfo`. You should see an `H264` / `VAEntrypointEncSlice` line.
+3. Check it with `docker exec ytch-bridge vainfo | grep -i h264`:
+   - `VAEntrypointEncSlice` means the normal mode works as is.
+   - `VAEntrypointEncSliceLP` only means the chip has just the low-power mode with this driver. Either set `VAAPI_LOW_POWER=1`, or switch to Intel's older driver with `LIBVA_DRIVER_NAME=i965`. On Skylake (6th-gen) chips the older driver usually offers the normal mode; check with `docker exec -e LIBVA_DRIVER_NAME=i965 ytch-bridge vainfo | grep -i h264`.
 
-If the stream fails, switch back to `libx264`.
+On startup the bridge runs a 2-second test encode. The log says either `hardware encoding (VA-API) works`, or `hardware encoding failed, falling back to libx264` with the reason, so a bad setting can't leave you with black channels.
 
 ## Checking on it
 
