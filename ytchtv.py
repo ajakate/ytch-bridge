@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+"""
+ytch-bridge: mirror YTCH (https://ytch.tv) channels as live TV for Jellyfin.
+
+Endpoints
+  /playlist.m3u      M3U tuner list for Jellyfin (one entry per YTCH channel)
+  /epg.xml           XMLTV guide with video titles
+  /stream/<n>.ts     live MPEG-TS stream of channel <n>, started on demand
+  /status            JSON debug info
+
+How it works
+  * YTCH publishes a rolling ~2 h schedule at /lists/list.json. Every video has
+    an absolute start time (playAt) and a duration, and its YouTube ID is
+    lightly obfuscated (XOR). We mirror that schedule.
+  * When someone tunes in, we find the video airing *now*, resolve a direct
+    stream URL with yt-dlp, and have ffmpeg start at the right offset. When it
+    ends we roll to the next scheduled video with continuous timestamps, so the
+    client sees one never-ending channel.
+  * Nothing is downloaded to disk. When the last viewer leaves (after a short
+    grace period) the channel's ffmpeg is stopped.
+  * Resolved stream URLs are cached (they stay valid for hours) and nearby /
+    recently watched channels are pre-resolved, so channel flipping is fast.
+
+Standard library + yt-dlp. Needs ffmpeg >= 6.1 on PATH.
+"""
+import html
+import json
+import logging
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import yt_dlp
+
+# --------------------------------------------------------------------------
+# Settings (all overridable with environment variables)
+# --------------------------------------------------------------------------
+
+
+def _env(name, default):
+    return os.environ.get(name, default)
+
+
+PORT = int(_env("PORT", "8089"))
+BASE_URL = _env("BASE_URL", "").rstrip("/")
+DATA_DIR = _env("DATA_DIR", "/data")
+LIST_URL = _env("YTCH_LIST_URL", "https://ytch.tv/lists/list.json")
+LIST_REFRESH = int(_env("LIST_REFRESH_SECONDS", "600"))
+
+ENCODER = _env("ENCODER", "libx264")  # libx264 | vaapi
+VAAPI_DEVICE = _env("VAAPI_DEVICE", "/dev/dri/renderD128")
+X264_PRESET = _env("X264_PRESET", "veryfast")
+WIDTH = int(_env("WIDTH", "854"))
+HEIGHT = int(_env("HEIGHT", "480"))
+FPS = int(_env("FPS", "30"))
+VIDEO_BITRATE = _env("VIDEO_BITRATE", "1500k")
+AUDIO_BITRATE = _env("AUDIO_BITRATE", "128k")
+BURST = float(_env("BURST_SECONDS", "4"))
+
+# Prefer H.264 <=480p (cheap to decode), fall back to anything <=480p.
+YT_FORMAT = _env(
+    "YT_FORMAT",
+    "bv*[height<=480][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b",
+)
+YT_COOKIES = _env("YTDLP_COOKIES", "")
+YT_PLAYER_CLIENT = _env("YTDLP_PLAYER_CLIENT", "")  # e.g. "tv,web_safari"
+
+WARM_MODE = _env("WARM_MODE", "nearby")  # none | nearby | all
+WARM_RADIUS = int(_env("WARM_RADIUS", "2"))
+WARM_RECENT_HOURS = float(_env("WARM_RECENT_HOURS", "3"))
+IDLE_GRACE = int(_env("IDLE_GRACE_SECONDS", "20"))
+AUTO_UPDATE = _env("AUTO_UPDATE", "1") == "1"
+EPG_FILL_HOURS = float(_env("EPG_FILL_HOURS", "12"))
+FONT = _env("SLATE_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+
+# Key hardcoded in YTCH's player (main.js); all chars XORed into one byte.
+YTCH_KEY = "6X93>._R`a]<W&UVrZ+fuX1Q"
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+TS_PACKET = 188
+READ_SIZE = TS_PACKET * 64          # ~12 KB reads keep latency low
+RING_BYTES = 1024 * 1024            # ~4-5 s of recent stream for new joiners
+CLIENT_QUEUE = 1024                 # chunks buffered per client before drop
+
+log = logging.getLogger("ytch")
+
+_XOR = 0
+for _c in YTCH_KEY:
+    _XOR ^= ord(_c)
+
+
+def decode_id(scrambled):
+    """list.json 'id' -> real 11-char YouTube video ID, or None."""
+    try:
+        vid = "".join(chr(int(scrambled[i:i + 2], 16) ^ _XOR)
+                      for i in range(0, len(scrambled), 2))
+    except (ValueError, TypeError):
+        return None
+    ok = len(vid) == 11 and all(c.isalnum() or c in "-_" for c in vid)
+    return vid if ok else None
+
+
+def http_get_json(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def atomic_write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# Schedule: mirror of YTCH's list.json
+# --------------------------------------------------------------------------
+
+
+class Schedule:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.channels = {}          # num -> {"name": str, "entries": {start: entry}}
+        self.time_offset = 0.0      # our clock minus YTCH's clock
+        self.last_fetch = 0.0
+        self.last_attempt = 0.0
+        self.cache_path = os.path.join(DATA_DIR, "list_cache.json")
+        if os.path.exists(self.cache_path):
+            try:
+                with open(self.cache_path) as f:
+                    self._merge(json.load(f), fetched_at=os.path.getmtime(self.cache_path))
+                log.info("loaded cached schedule (%d channels)", len(self.channels))
+            except Exception as e:  # noqa: BLE001
+                log.warning("could not load cached schedule: %s", e)
+
+    # YTCH's notion of "now", corrected for clock skew like its player does.
+    def now(self):
+        return time.time() - self.time_offset
+
+    def to_wall(self, ytch_ts):
+        return ytch_ts + self.time_offset
+
+    def fetch(self):
+        self.last_attempt = time.time()
+        data = http_get_json(f"{LIST_URL}?t={int(time.time() * 1000)}")
+        self._merge(data, fetched_at=time.time())
+        self.last_fetch = time.time()
+        try:
+            atomic_write_json(self.cache_path, data)
+        except OSError as e:
+            log.warning("could not cache schedule: %s", e)
+        log.info("schedule refreshed: %d channels, %d entries",
+                 len(self.channels), sum(len(c["entries"]) for c in self.channels.values()))
+
+    def fetch_if_due(self, min_gap=30):
+        """Synchronous refresh used when a session runs out of schedule."""
+        if time.time() - self.last_attempt < min_gap:
+            return False
+        try:
+            self.fetch()
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("schedule fetch failed: %s", e)
+            return False
+
+    def _merge(self, data, fetched_at):
+        with self.lock:
+            for key, ch in data.items():
+                if not str(key).isdigit() or not isinstance(ch, dict):
+                    continue
+                num = int(key)
+                c = self.channels.setdefault(num, {"name": ch.get("name") or f"channel {num}",
+                                                   "entries": {}})
+                c["name"] = ch.get("name") or c["name"]
+                if "timeNow" in ch:
+                    try:
+                        self.time_offset = fetched_at - float(ch["timeNow"])
+                    except (TypeError, ValueError):
+                        pass
+                new = {}
+                for v in (ch.get("videos") or {}).values():
+                    vid = decode_id(v.get("id", ""))
+                    if not vid:
+                        continue
+                    try:
+                        start, dur = int(v["playAt"]), int(v["duration"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if dur <= 0:
+                        continue
+                    new[start] = {"id": vid, "start": start, "duration": dur,
+                                  "source": v.get("sourceId", "")}
+                if new:
+                    # The newest fetch is authoritative from its first entry on.
+                    first = min(new)
+                    for s in [s for s in c["entries"] if s >= first]:
+                        del c["entries"][s]
+                    c["entries"].update(new)
+                cutoff = time.time() - self.time_offset - 3 * 3600
+                for s in [s for s, e in c["entries"].items() if s + e["duration"] < cutoff]:
+                    del c["entries"][s]
+
+    def channel_nums(self):
+        with self.lock:
+            return sorted(self.channels)
+
+    def name(self, num):
+        with self.lock:
+            c = self.channels.get(num)
+            return c["name"] if c else f"channel {num}"
+
+    def entries(self, num):
+        with self.lock:
+            c = self.channels.get(num)
+            return sorted(c["entries"].values(), key=lambda e: e["start"]) if c else []
+
+    def current(self, num, t=None):
+        t = self.now() if t is None else t
+        for e in self.entries(num):
+            if e["start"] <= t < e["start"] + e["duration"]:
+                return e
+        return None
+
+    def all_ids(self):
+        with self.lock:
+            return {e["id"] for c in self.channels.values() for e in c["entries"].values()}
+
+
+# --------------------------------------------------------------------------
+# Titles for the guide (YouTube oEmbed, no API key needed)
+# --------------------------------------------------------------------------
+
+
+class Titles:
+    def __init__(self):
+        self.path = os.path.join(DATA_DIR, "titles.json")
+        self.lock = threading.Lock()
+        self.cache = {}
+        if os.path.exists(self.path):
+            try:
+                with open(self.path) as f:
+                    self.cache = json.load(f)
+            except Exception:  # noqa: BLE001
+                self.cache = {}
+
+    def get(self, vid):
+        with self.lock:
+            return self.cache.get(vid)
+
+    def _lookup(self, vid):
+        url = ("https://www.youtube.com/oembed?format=json&url="
+               + urllib.parse.quote(f"https://www.youtube.com/watch?v={vid}", safe=""))
+        try:
+            d = http_get_json(url, timeout=10)
+            return {"title": d.get("title"), "author": d.get("author_name"), "t": time.time()}
+        except Exception:  # noqa: BLE001
+            return {"title": None, "author": None, "t": time.time()}
+
+    def prefetch(self, ids):
+        now = time.time()
+        with self.lock:
+            todo = [v for v in ids
+                    if v not in self.cache
+                    or (self.cache[v].get("title") is None and now - self.cache[v]["t"] > 6 * 3600)]
+        if not todo:
+            return
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = dict(zip(todo, ex.map(self._lookup, todo)))
+        with self.lock:
+            self.cache.update(results)
+            keep = set(ids)
+            if len(self.cache) > 4000:
+                self.cache = {k: v for k, v in self.cache.items() if k in keep}
+            try:
+                atomic_write_json(self.path, self.cache)
+            except OSError:
+                pass
+        log.info("guide titles: looked up %d videos", len(todo))
+
+
+# --------------------------------------------------------------------------
+# Resolver: yt-dlp lookups with caching
+# --------------------------------------------------------------------------
+
+
+class ResolveError(Exception):
+    pass
+
+
+class Resolver:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}       # vid -> (expires_at, inputs)
+        self.inflight = {}    # vid -> threading.Event
+        self.failed = {}      # vid -> retry_after
+        self.errors = {}      # vid -> message
+        self.sem = threading.Semaphore(2)  # be gentle with YouTube
+        self.stats = {"hits": 0, "misses": 0, "failures": 0}
+
+    @staticmethod
+    def _expiry(url):
+        try:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            if "expire" in q:
+                return float(q["expire"][0])
+            m = url.split("/expire/")
+            if len(m) > 1:
+                return float(m[1].split("/")[0])
+        except (ValueError, IndexError):
+            pass
+        return time.time() + 3 * 3600
+
+    def is_failed(self, vid):
+        with self.lock:
+            return self.failed.get(vid, 0) > time.time()
+
+    def cached(self, vid, need_seconds=0):
+        with self.lock:
+            hit = self.cache.get(vid)
+            if hit and hit[0] - time.time() > need_seconds + 120:
+                return hit[1]
+        return None
+
+    def get(self, vid, need_seconds=0):
+        while True:
+            with self.lock:
+                hit = self.cache.get(vid)
+                if hit and hit[0] - time.time() > need_seconds + 120:
+                    self.stats["hits"] += 1
+                    return hit[1]
+                if self.failed.get(vid, 0) > time.time():
+                    raise ResolveError(self.errors.get(vid, "recently failed"))
+                ev = self.inflight.get(vid)
+                if ev is None:
+                    ev = threading.Event()
+                    self.inflight[vid] = ev
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                ev.wait(60)
+                continue
+            try:
+                self.stats["misses"] += 1
+                t0 = time.time()
+                with self.sem:
+                    inputs = self._extract(vid)
+                exp = min(self._expiry(i["url"]) for i in inputs)
+                with self.lock:
+                    self.cache[vid] = (exp, inputs)
+                    self.failed.pop(vid, None)
+                log.info("resolved %s in %.1fs", vid, time.time() - t0)
+                return inputs
+            except Exception as e:  # noqa: BLE001
+                msg = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+                with self.lock:
+                    self.failed[vid] = time.time() + 3600
+                    self.errors[vid] = msg
+                    self.stats["failures"] += 1
+                log.warning("could not resolve %s: %s", vid, msg)
+                raise ResolveError(msg) from e
+            finally:
+                with self.lock:
+                    self.inflight.pop(vid, None)
+                ev.set()
+
+    def invalidate(self, vid):
+        with self.lock:
+            self.cache.pop(vid, None)
+
+    def prune(self):
+        now = time.time()
+        with self.lock:
+            for k in [k for k, (exp, _) in self.cache.items() if exp < now]:
+                del self.cache[k]
+            for k in [k for k, t in self.failed.items() if t < now]:
+                del self.failed[k]
+                self.errors.pop(k, None)
+
+    def _extract(self, vid):
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "format": YT_FORMAT,
+            "noplaylist": True,
+            "socket_timeout": 15,
+            "cachedir": os.path.join(DATA_DIR, "yt-dlp-cache"),
+        }
+        if YT_COOKIES:
+            opts["cookiefile"] = YT_COOKIES
+        if YT_PLAYER_CLIENT:
+            opts["extractor_args"] = {"youtube": {"player_client": YT_PLAYER_CLIENT.split(",")}}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        if info.get("is_live"):
+            raise ResolveError("live streams are not supported")
+        fmts = info.get("requested_formats") or [info]
+        inputs = []
+        for f in fmts:
+            if not f.get("url"):
+                continue
+            inputs.append({
+                "url": f["url"],
+                "headers": f.get("http_headers") or info.get("http_headers") or {},
+                "video": f.get("vcodec") not in (None, "none"),
+                "audio": f.get("acodec") not in (None, "none"),
+            })
+        if not inputs or not any(i["video"] for i in inputs):
+            raise ResolveError("no playable video format")
+        return inputs
+
+
+# --------------------------------------------------------------------------
+# ffmpeg command building
+# --------------------------------------------------------------------------
+
+
+def _video_filter():
+    vf = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
+          f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS}")
+    if ENCODER == "vaapi":
+        vf += ",format=nv12,hwupload"
+    else:
+        vf += ",format=yuv420p"
+    return vf
+
+
+def _encode_args(ts_offset, duration):
+    gop = str(FPS * 2)
+    bufsize = f"{int(VIDEO_BITRATE.rstrip('kK')) * 2}k" if VIDEO_BITRATE[-1] in "kK" else VIDEO_BITRATE
+    if ENCODER == "vaapi":
+        v = ["-c:v", "h264_vaapi", "-b:v", VIDEO_BITRATE, "-maxrate", VIDEO_BITRATE,
+             "-g", gop, "-bf", "0"]
+    else:
+        v = ["-c:v", "libx264", "-preset", X264_PRESET, "-tune", "zerolatency",
+             "-profile:v", "high", "-level", "4.0",
+             "-b:v", VIDEO_BITRATE, "-maxrate", VIDEO_BITRATE, "-bufsize", bufsize,
+             "-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
+             "-x264-params", "repeat-headers=1"]
+    a = ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ac", "2", "-ar", "48000"]
+    out = ["-t", f"{duration:.3f}",
+           "-output_ts_offset", f"{ts_offset:.3f}",
+           "-mpegts_flags", "+resend_headers",
+           "-f", "mpegts", "pipe:1"]
+    return v + a + out
+
+
+def build_video_cmd(inputs, start_at, ts_offset, duration, burst=0.0):
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error"]
+    if ENCODER == "vaapi":
+        cmd += ["-vaapi_device", VAAPI_DEVICE]
+    vidx = aidx = None
+    for n, inp in enumerate(inputs):
+        url = inp["url"]
+        if url.startswith("http"):
+            hdr = "".join(f"{k}: {v}\r\n" for k, v in inp["headers"].items())
+            if hdr:
+                cmd += ["-headers", hdr]
+            cmd += ["-reconnect", "1", "-reconnect_on_network_error", "1",
+                    "-reconnect_delay_max", "4"]
+        # Burst only on tune-in so the player fills its buffer fast; later
+        # segments run at real time so we stay in step with YTCH's schedule.
+        cmd += ["-readrate", "1", "-readrate_initial_burst", f"{burst:g}"]
+        if start_at > 0:
+            cmd += ["-ss", f"{start_at:.2f}"]
+        cmd += ["-i", url]
+        if inp["video"] and vidx is None:
+            vidx = n
+        if inp["audio"] and aidx is None:
+            aidx = n
+    if aidx is None:  # silent video: add a silent track so the stream layout never changes
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        aidx = len(inputs)
+    cmd += ["-map", f"{vidx}:v:0", "-map", f"{aidx}:a:0",
+            "-vf", _video_filter(), "-af", "aresample=48000:async=1"]
+    return cmd + _encode_args(ts_offset, duration)
+
+
+def build_slate_cmd(text, ts_offset, duration):
+    safe = text.replace("\\", "").replace(":", "\\:").replace("'", "")
+    draw = (f"drawtext=fontfile={FONT}:text='{safe}':fontcolor=white:fontsize=36:"
+            f"x=(w-text_w)/2:y=(h-text_h)/2")
+    cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error"]
+    if ENCODER == "vaapi":
+        cmd += ["-vaapi_device", VAAPI_DEVICE]
+    cmd += ["-readrate", "1", "-f", "lavfi", "-i", f"color=c=0x1c1c28:s={WIDTH}x{HEIGHT}:r={FPS}",
+            "-readrate", "1", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-map", "0:v", "-map", "1:a",
+            "-vf", (draw + "," + _video_filter()) if os.path.exists(FONT) else _video_filter(),
+            "-af", "aresample=48000"]
+    return cmd + _encode_args(ts_offset, duration)
+
+
+# --------------------------------------------------------------------------
+# Sessions: one ffmpeg pipeline per watched channel, shared by all viewers
+# --------------------------------------------------------------------------
+
+
+class Client:
+    def __init__(self):
+        self.q = queue.Queue(maxsize=CLIENT_QUEUE)
+        self.dead = False
+
+
+class Session(threading.Thread):
+    def __init__(self, num, manager):
+        super().__init__(daemon=True, name=f"ch{num}")
+        self.num = num
+        self.mgr = manager
+        self.lock = threading.Lock()
+        self.clients = set()
+        self.ring = deque()
+        self.ring_size = 0
+        self.empty_since = time.time()
+        self.stop_evt = threading.Event()
+        self.proc = None
+        self.played = set()       # schedule starts already aired in this session
+        self.skip = set()         # video ids that failed in this session
+        self.now_playing = None
+        self.started = time.time()
+        self.bytes_out = 0
+
+    # ---- viewers ----
+    def subscribe(self):
+        c = Client()
+        with self.lock:
+            for chunk in self.ring:
+                try:
+                    c.q.put_nowait(chunk)
+                except queue.Full:
+                    break
+            self.clients.add(c)
+        return c
+
+    def unsubscribe(self, c):
+        with self.lock:
+            self.clients.discard(c)
+            if not self.clients:
+                self.empty_since = time.time()
+
+    def viewer_count(self):
+        with self.lock:
+            return len(self.clients)
+
+    def _idle_expired(self):
+        with self.lock:
+            return not self.clients and time.time() - self.empty_since > IDLE_GRACE
+
+    def _broadcast(self, chunk):
+        with self.lock:
+            self.ring.append(chunk)
+            self.ring_size += len(chunk)
+            while self.ring_size > RING_BYTES and len(self.ring) > 1:
+                self.ring_size -= len(self.ring.popleft())
+            for c in list(self.clients):
+                try:
+                    c.q.put_nowait(chunk)
+                except queue.Full:
+                    c.dead = True
+                    self.clients.discard(c)
+                    log.warning("ch%d: dropping a client that fell too far behind", self.num)
+        self.bytes_out += len(chunk)
+
+    # ---- schedule walking ----
+    def _plan(self):
+        """Return (entry, start_at) for what should air next, or None."""
+        sched = self.mgr.schedule
+        for attempt in range(2):
+            t = sched.now()
+            entries = sched.entries(self.num)
+            cands = [e for e in entries
+                     if e["start"] + e["duration"] > t
+                     and e["start"] not in self.played
+                     and e["id"] not in self.skip
+                     and not self.mgr.resolver.is_failed(e["id"])]
+            if cands:
+                e = cands[0]
+                if e["start"] <= t:
+                    start_at = t - e["start"]
+                    if start_at < 10:          # same rule as YTCH's player
+                        start_at = 0.0
+                else:
+                    start_at = 0.0             # ahead of schedule (after a skip)
+                return e, start_at
+            if attempt == 0 and not sched.fetch_if_due():
+                break
+        return None
+
+    def _prefetch_next(self, after_start):
+        """Resolve the next two upcoming videos so the transition is instant."""
+        n = 0
+        for e in self.mgr.schedule.entries(self.num):
+            if e["start"] > after_start and e["id"] not in self.skip \
+                    and not self.mgr.resolver.is_failed(e["id"]):
+                self.mgr.warm_async(e["id"], e["duration"])
+                n += 1
+                if n == 2:
+                    return
+
+    # ---- main loop ----
+    def run(self):
+        log.info("ch%d: session started", self.num)
+        ts_offset = 0.0
+        burst = BURST
+        try:
+            while not self.stop_evt.is_set() and not self._idle_expired():
+                plan = self._plan()
+                if plan is None:
+                    self.now_playing = None
+                    ts_offset += self._run_ffmpeg(
+                        build_slate_cmd("We'll be right back", ts_offset, 15), 15, ts_offset) + 0.05
+                    continue
+                e, start_at = plan
+                remaining = max(1.0, e["duration"] - start_at)
+                try:
+                    inputs = self.mgr.resolver.get(e["id"], need_seconds=remaining)
+                except ResolveError:
+                    self.skip.add(e["id"])
+                    ts_offset += self._run_ffmpeg(
+                        build_slate_cmd("Technical difficulties", ts_offset, 4), 4, ts_offset) + 0.05
+                    continue
+                self.played.add(e["start"])
+                self.now_playing = {"id": e["id"], "start_at": round(start_at, 1),
+                                    "duration": e["duration"]}
+                log.info("ch%d: playing %s from %.0fs", self.num, e["id"], start_at)
+                prefetch_at = time.time() + max(0.0, remaining - 90)
+                threading.Timer(max(0.0, prefetch_at - time.time()),
+                                self._prefetch_next, args=(e["start"],)).start()
+                emitted = self._run_ffmpeg(
+                    build_video_cmd(inputs, start_at, ts_offset, remaining, burst), remaining, ts_offset,
+                    burst)
+                burst = 0.0
+                if emitted < min(5.0, remaining - 1):
+                    # Died almost immediately: URL may be stale or blocked.
+                    self.mgr.resolver.invalidate(e["id"])
+                    self.skip.add(e["id"])
+                # small gap so the last AAC frame never overlaps the next segment
+                ts_offset += max(emitted, 0.5) + 0.05
+        finally:
+            self._kill()
+            with self.lock:
+                for c in self.clients:
+                    c.dead = True
+                self.clients.clear()
+            self.mgr.session_ended(self)
+            log.info("ch%d: session stopped", self.num)
+
+    def _run_ffmpeg(self, cmd, planned, ts_offset, burst=0.0):
+        """Run one ffmpeg segment, fan out its output. Returns seconds emitted (upper bound)."""
+        t0 = time.time()
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         bufsize=0)
+        except OSError as e:
+            log.error("ch%d: cannot start ffmpeg: %s", self.num, e)
+            time.sleep(2)
+            return 0.5
+        err_tail = deque(maxlen=8)
+
+        def drain(p=self.proc):
+            for line in iter(p.stderr.readline, b""):
+                err_tail.append(line.decode("utf-8", "replace").strip())
+        threading.Thread(target=drain, daemon=True).start()
+
+        fd = self.proc.stdout.fileno()
+        pending = b""
+        while True:
+            try:
+                data = os.read(fd, READ_SIZE)
+            except OSError:
+                break
+            if not data:
+                break
+            pending += data
+            usable = len(pending) - (len(pending) % TS_PACKET)
+            if usable:
+                self._broadcast(pending[:usable])
+                pending = pending[usable:]
+            if self.stop_evt.is_set() or self._idle_expired():
+                self._kill()
+                break
+        rc = self.proc.wait()
+        self.proc = None
+        elapsed = time.time() - t0
+        if rc == 0:
+            return planned
+        if err_tail and not self.stop_evt.is_set() and not self._idle_expired():
+            log.warning("ch%d: ffmpeg exited %s: %s", self.num, rc, " | ".join(err_tail))
+        # ffmpeg is rate limited, so it can't have emitted more than this:
+        return min(planned, elapsed + burst + 1.0)
+
+    def _kill(self):
+        p = self.proc
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def stop(self):
+        self.stop_evt.set()
+        self._kill()
+
+
+class Manager:
+    def __init__(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        self.schedule = Schedule()
+        self.titles = Titles()
+        self.resolver = Resolver()
+        self.lock = threading.Lock()
+        self.sessions = {}
+        self.recent = {}   # num -> last tuned time
+        self.warm_pool = ThreadPoolExecutor(max_workers=2)
+        self.warm_pending = set()
+
+    def get_session(self, num):
+        with self.lock:
+            s = self.sessions.get(num)
+            if s is None or not s.is_alive() or s.stop_evt.is_set():
+                s = Session(num, self)
+                self.sessions[num] = s
+                s.start()
+            self.recent[num] = time.time()
+            return s
+
+    def session_ended(self, s):
+        with self.lock:
+            if self.sessions.get(s.num) is s:
+                del self.sessions[s.num]
+
+    def active(self):
+        with self.lock:
+            return {n: s for n, s in self.sessions.items() if s.is_alive()}
+
+    # ---- warming ----
+    def warm_async(self, vid, need_seconds):
+        if self.resolver.cached(vid, need_seconds) or self.resolver.is_failed(vid):
+            return
+        with self.lock:
+            if vid in self.warm_pending:
+                return
+            self.warm_pending.add(vid)
+
+        def job():
+            try:
+                self.resolver.get(vid, need_seconds)
+            except ResolveError:
+                pass
+            finally:
+                with self.lock:
+                    self.warm_pending.discard(vid)
+        self.warm_pool.submit(job)
+
+    def warm_targets(self):
+        nums = self.schedule.channel_nums()
+        if WARM_MODE == "all":
+            return nums
+        if WARM_MODE != "nearby" or not nums:
+            return []
+        now = time.time()
+        with self.lock:
+            hot = set(self.sessions) | {n for n, t in self.recent.items()
+                                        if now - t < WARM_RECENT_HOURS * 3600}
+        targets = set()
+        for n in hot:
+            for d in range(-WARM_RADIUS, WARM_RADIUS + 1):
+                targets.add(nums[(nums.index(n) + d) % len(nums)] if n in nums else n)
+        return sorted(targets)
+
+    def warm_loop(self):
+        while True:
+            try:
+                self.resolver.prune()
+                t = self.schedule.now()
+                for n in self.warm_targets():
+                    e = self.schedule.current(n, t)
+                    if e:
+                        self.warm_async(e["id"], e["start"] + e["duration"] - t)
+            except Exception as e:  # noqa: BLE001
+                log.warning("warm loop: %s", e)
+            time.sleep(45)
+
+    def refresh_loop(self):
+        while True:
+            try:
+                self.schedule.fetch()
+            except Exception as e:  # noqa: BLE001
+                log.warning("schedule fetch failed: %s", e)
+            try:
+                self.titles.prefetch(self.schedule.all_ids())
+            except Exception as e:  # noqa: BLE001
+                log.warning("title lookup failed: %s", e)
+            time.sleep(LIST_REFRESH)
+
+    def update_loop(self):
+        """Once a day, when idle, update yt-dlp and restart if it changed."""
+        last = time.time()
+        while True:
+            time.sleep(1800)
+            if time.time() - last < 86400 or self.active():
+                continue
+            last = time.time()
+            before = yt_dlp.version.__version__
+            try:
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U",
+                                "--no-cache-dir", "yt-dlp[default]"],
+                               check=True, timeout=600, capture_output=True)
+                after = subprocess.run(
+                    [sys.executable, "-c", "import yt_dlp;print(yt_dlp.version.__version__)"],
+                    capture_output=True, text=True, timeout=60).stdout.strip()
+            except Exception as e:  # noqa: BLE001
+                log.warning("yt-dlp update failed: %s", e)
+                continue
+            if after and after != before and not self.active():
+                log.info("yt-dlp updated %s -> %s, restarting", before, after)
+                os._exit(0)
+
+    # ---- outputs ----
+    def m3u(self, base):
+        lines = [f'#EXTM3U url-tvg="{base}/epg.xml" x-tvg-url="{base}/epg.xml"']
+        for n in self.schedule.channel_nums():
+            name = self.schedule.name(n).title()
+            lines.append(f'#EXTINF:-1 tvg-id="ytch.{n}" tvg-chno="{n}" tvg-name="{name}" '
+                         f'group-title="YTCH",{name}')
+            lines.append(f"{base}/stream/{n}.ts")
+        return "\n".join(lines) + "\n"
+
+    def xmltv(self):
+        def ts(x):
+            return datetime.fromtimestamp(x, timezone.utc).strftime("%Y%m%d%H%M%S +0000")
+        esc = html.escape
+        out = ['<?xml version="1.0" encoding="UTF-8"?>',
+               '<tv generator-info-name="ytch-bridge" source-info-url="https://ytch.tv">']
+        nums = self.schedule.channel_nums()
+        for n in nums:
+            out.append(f'  <channel id="ytch.{n}"><display-name>{esc(self.schedule.name(n).title())}'
+                       f'</display-name><display-name>{n}</display-name></channel>')
+        for n in nums:
+            cat = esc(self.schedule.name(n).title())
+            entries = self.schedule.entries(n)
+            for e in entries:
+                t = self.titles.get(e["id"]) or {}
+                title = t.get("title") or "YouTube video"
+                author = t.get("author") or ""
+                start = self.schedule.to_wall(e["start"])
+                stop = start + e["duration"]
+                desc = f"{author} · youtube.com/watch?v={e['id']}" if author else \
+                    f"youtube.com/watch?v={e['id']}"
+                out.append(
+                    f'  <programme channel="ytch.{n}" start="{ts(start)}" stop="{ts(stop)}">'
+                    f'<title>{esc(title)}</title>'
+                    + (f'<sub-title>{esc(author)}</sub-title>' if author else "")
+                    + f'<desc>{esc(desc)}</desc><category>{cat}</category>'
+                    f'<icon src="https://i.ytimg.com/vi/{e["id"]}/hqdefault.jpg"/></programme>')
+            # YTCH only publishes ~2 h ahead. Fill the rest of the day with
+            # placeholder blocks so the guide never looks empty between refreshes.
+            last = self.schedule.to_wall(entries[-1]["start"] + entries[-1]["duration"]) \
+                if entries else time.time()
+            horizon = time.time() + EPG_FILL_HOURS * 3600
+            while last < horizon:
+                nxt = (int(last) // 3600 + 1) * 3600
+                out.append(f'  <programme channel="ytch.{n}" start="{ts(last)}" stop="{ts(nxt)}">'
+                           f'<title>More {cat}</title><desc>Schedule not published yet.</desc>'
+                           f'<category>{cat}</category></programme>')
+                last = nxt
+        out.append("</tv>")
+        return "\n".join(out) + "\n"
+
+    def status(self):
+        act = self.active()
+        return {
+            "channels": len(self.schedule.channel_nums()),
+            "schedule_age_s": round(time.time() - self.schedule.last_fetch) if self.schedule.last_fetch else None,
+            "clock_offset_s": round(self.schedule.time_offset, 1),
+            "encoder": ENCODER,
+            "yt_dlp": yt_dlp.version.__version__,
+            "resolver": dict(self.resolver.stats, cached=len(self.resolver.cache),
+                             failed=len(self.resolver.failed)),
+            "warm_targets": self.warm_targets(),
+            "sessions": {n: {"viewers": s.viewer_count(), "now_playing": s.now_playing,
+                             "uptime_s": round(time.time() - s.started),
+                             "mb_out": round(s.bytes_out / 1e6, 1)}
+                         for n, s in act.items()},
+        }
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+MGR = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ytch-bridge"
+
+    def log_message(self, fmt, *args):
+        log.debug("%s %s", self.address_string(), fmt % args)
+
+    def _base(self):
+        return BASE_URL or f"http://{self.headers.get('Host', f'localhost:{PORT}')}"
+
+    def _send(self, code, ctype, body, head=False):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def _stream_num(self, path):
+        part = path[len("/stream/"):]
+        part = part.split(".")[0]
+        return int(part) if part.isdigit() else None
+
+    def do_HEAD(self):
+        self._route(head=True)
+
+    def do_GET(self):
+        self._route(head=False)
+
+    def _route(self, head):
+        path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        if path in ("/playlist.m3u", "/playlist.m3u8", "/channels.m3u"):
+            return self._send(200, "audio/x-mpegurl; charset=utf-8", MGR.m3u(self._base()), head)
+        if path in ("/epg.xml", "/xmltv.xml", "/guide.xml"):
+            return self._send(200, "application/xml; charset=utf-8", MGR.xmltv(), head)
+        if path == "/status":
+            return self._send(200, "application/json", json.dumps(MGR.status(), indent=1), head)
+        if path == "/":
+            return self._send(200, "text/plain; charset=utf-8",
+                              f"ytch-bridge\n\nM3U:   {self._base()}/playlist.m3u\n"
+                              f"XMLTV: {self._base()}/epg.xml\nStatus: {self._base()}/status\n", head)
+        if path.startswith("/stream/"):
+            num = self._stream_num(path)
+            if num is None or num not in MGR.schedule.channel_nums():
+                return self._send(404, "text/plain", "no such channel\n", head)
+            if head:
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp2t")
+                self.end_headers()
+                return None
+            return self._stream(num)
+        return self._send(404, "text/plain", "not found\n", head)
+
+    def _stream(self, num):
+        session = MGR.get_session(num)
+        client = session.subscribe()
+        log.info("ch%d: viewer connected (%s)", num, self.client_address[0])
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while not client.dead:
+                try:
+                    chunk = client.q.get(timeout=30)
+                except queue.Empty:
+                    if not session.is_alive():
+                        break
+                    continue
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            session.unsubscribe(client)
+            log.info("ch%d: viewer disconnected", num)
+
+
+def main():
+    global MGR
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(message)s")
+    MGR = Manager()
+    for target in (MGR.refresh_loop, MGR.warm_loop):
+        threading.Thread(target=target, daemon=True).start()
+    if AUTO_UPDATE:
+        threading.Thread(target=MGR.update_loop, daemon=True).start()
+
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads = True
+
+    def shutdown(*_):
+        for s in MGR.active().values():
+            s.stop()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    log.info("ytch-bridge on :%d (encoder=%s, warm=%s)", PORT, ENCODER, WARM_MODE)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

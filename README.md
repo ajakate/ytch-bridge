@@ -1,0 +1,125 @@
+# ytch-bridge
+
+Watch YTCH's curated channels (https://ytch.tv) as Live TV in Jellyfin.
+
+- **M3U playlist** with all of YTCH's channels (40 right now), numbered like YTCH.
+- **XMLTV guide** with real video titles, creators and thumbnails.
+- **Live, in sync with YTCH**: tuning in drops you into whatever is airing at that moment.
+- **On demand only**: nothing streams unless someone is watching, and each channel stops about 20 s after its last viewer leaves.
+- **No downloads**: video streams from YouTube through ffmpeg to Jellyfin. Disk use is a few MB of cache.
+- **Fast channel flipping**: stream URLs are cached for hours, and channels near the ones you watch are resolved ahead of time.
+
+## How it works
+
+YTCH publishes a rolling ~2 hour schedule at `https://ytch.tv/lists/list.json`. Every video has an absolute start time and a duration. ytch-bridge mirrors that schedule. When you tune in it:
+
+1. finds the video airing now and how far into it the channel is,
+2. gets a direct ≤480p stream URL with yt-dlp (or uses the cached one),
+3. starts ffmpeg at that offset and sends a 480p H.264/AAC MPEG-TS stream to Jellyfin,
+4. rolls straight into the next scheduled video when one ends, with continuous timestamps, so the player sees one unbroken channel.
+
+If a video won't play (deleted, age-restricted, region-locked), the bridge skips to the next one. If the schedule runs out (for example, if YTCH is down), it shows a "We'll be right back" card and keeps retrying.
+
+## Install
+
+Every push to `main` builds the image with GitHub Actions and publishes it as `ghcr.io/ajakate/ytch-bridge:latest`. Each build is also tagged with its short commit SHA, so you can pin or roll back to a specific build.
+
+1. **One-time login (private repo only).** The image is private while the repo is.
+   - Create a GitHub personal access token (classic) with only the `read:packages` scope.
+   - On the server, run:
+     ```bash
+     echo <token> | docker login ghcr.io -u ajakate --password-stdin
+     ```
+2. Add the service from `docker-compose.yml` to your compose file. Set `BASE_URL` to your server's LAN IP.
+3. Start it:
+   ```bash
+   docker compose pull ytch-bridge && docker compose up -d ytch-bridge
+   docker logs -f ytch-bridge
+   ```
+4. Check that it works: open `http://<server-ip>:8089/` in a browser, then `/playlist.m3u` and `/epg.xml`.
+
+### Updating after a change
+
+Wait for the **Build and publish Docker image** run to go green under the repo's **Actions** tab (a few minutes), then run:
+
+```bash
+docker compose pull ytch-bridge && docker compose up -d ytch-bridge
+```
+
+To roll back, change the image tag in your compose file to an older build's `sha-xxxxxxx` tag.
+
+### Building locally instead
+
+```bash
+docker build -t ytch-bridge . && docker run --rm -p 8089:8089 -v $PWD/data:/data ytch-bridge
+```
+
+## Jellyfin setup
+
+1. **Dashboard → Live TV → Tuner Devices → Add (+)**
+   - Tuner type: **M3U Tuner**
+   - File or URL: `http://<server-ip>:8089/playlist.m3u`
+   - If you see **Allow stream sharing**, turn it on.
+   - If you see **Read input at native frame rate**, turn it off. The bridge already paces the stream, and this setting slows tune-in.
+2. **Dashboard → Live TV → TV Guide Data Providers → Add → XMLTV**
+   - File or URL: `http://<server-ip>:8089/epg.xml`
+   - Enable it for all tuners/channels.
+3. **Make the guide refresh often (important).** YTCH only publishes about 2 hours ahead, and Jellyfin refreshes guide data once a day by default.
+   - **Dashboard → Scheduled Tasks → Refresh Guide**: change the trigger to an interval of **every 1 hour** (30 minutes is even better).
+   - Without this, the guide shows real titles for the first 2 hours after each refresh, then "More <channel>" placeholder blocks.
+4. Run **Refresh Guide** once by hand. The channels then show up under **Live TV**.
+
+Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin only has to repackage it, not re-encode.
+
+## Settings (environment variables)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `BASE_URL` | from request | Address put in the M3U links, e.g. `http://192.168.1.50:8089` |
+| `ENCODER` | `libx264` | `libx264` (CPU) or `vaapi` (Intel Quick Sync, needs `/dev/dri`) |
+| `WIDTH` / `HEIGHT` / `FPS` | `854` / `480` / `30` | Output size. Every video is fitted to this with black bars as needed |
+| `VIDEO_BITRATE` / `AUDIO_BITRATE` | `1500k` / `128k` | Stream bitrates (about 0.75 GB per hour of watching) |
+| `X264_PRESET` | `veryfast` | Use `superfast` or `ultrafast` if CPU is tight |
+| `WARM_MODE` | `nearby` | `nearby`, `all` or `none` (see below) |
+| `WARM_RADIUS` | `2` | How many channels either side of a watched channel to pre-resolve |
+| `WARM_RECENT_HOURS` | `3` | How long a watched channel counts as "recent" for warming |
+| `IDLE_GRACE_SECONDS` | `20` | How long a channel keeps running after the last viewer leaves |
+| `BURST_SECONDS` | `4` | Seconds of video sent as fast as possible on tune-in, to fill the player's buffer |
+| `EPG_FILL_HOURS` | `12` | How far ahead to pad the guide with placeholder blocks |
+| `YTDLP_COOKIES` | (empty) | Path to a cookies.txt, if YouTube starts asking to "confirm you're not a bot" |
+| `YTDLP_PLAYER_CLIENT` | (empty) | Override yt-dlp's YouTube client list, e.g. `tv,web_safari` |
+| `AUTO_UPDATE` | `1` | Update yt-dlp on start and daily when idle (restarts the container if it changed) |
+
+### Warming (fast channel switching)
+
+Getting a stream URL from YouTube takes about 2–4 seconds. That's most of the tune-in time. Cached URLs stay valid for hours, so a cached channel starts in about 1 second.
+
+- `nearby` (default): every 45 s, the bridge resolves "now playing" for any channel you're watching or watched in the last 3 hours, plus 2 channels either side. Flipping up and down is usually instant.
+- `all`: does the same for every channel. Every channel tunes fast, at the cost of roughly 4–5 YouTube lookups a minute around the clock. That's the kind of traffic that can get a home IP rate-limited, so try `nearby` first.
+- `none`: only resolves on tune-in.
+
+While you watch a channel, the next two videos are always resolved ahead of time, so moving from one video to the next has no lookup delay.
+
+### Using Quick Sync (ENCODER=vaapi)
+
+The i3-6100T's HD 530 graphics can encode H.264 in hardware, which cuts CPU use a lot. To try it:
+
+1. Uncomment the `devices:` lines in the compose file.
+2. Set `ENCODER=vaapi`.
+3. Check it with `docker exec ytch-bridge vainfo`. You should see an `H264` / `VAEntrypointEncSlice` line.
+
+If the stream fails, switch back to `libx264`.
+
+## Checking on it
+
+`http://<server-ip>:8089/status` shows active channels, viewer counts, what's playing, cache hits and misses, and which channels are being warmed.
+
+## Troubleshooting
+
+- **"Sign in to confirm you're not a bot" in the logs.** YouTube is throttling your IP. Export your YouTube cookies to a `cookies.txt` file, mount it into the container, and set `YTDLP_COOKIES=/data/cookies.txt`. Also set `WARM_MODE=nearby` or `none`.
+- **Lots of videos failing at once.** yt-dlp is probably out of date. Run `docker restart ytch-bridge` (it updates on start).
+- **YTCH changed something.** If `/status` shows `channels: 0`, YTCH may have moved `list.json` or changed how video IDs are scrambled. The schedule cache in `/data` keeps the last schedule, but it will run out after about 2 hours.
+
+## A note on creators
+
+Like YTCH itself, this plays videos without YouTube's ads, so creators don't earn from these views. Consider supporting the ones you end up liking.

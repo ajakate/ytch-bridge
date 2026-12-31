@@ -1,0 +1,25 @@
+# Add this service to your servarr compose file.
+# The image is built by GitHub Actions on every push to main.
+services:
+  ytch-bridge:
+    image: ghcr.io/ajakate/ytch-bridge:latest
+    container_name: ytch-bridge
+    restart: unless-stopped
+    ports:
+      - "8089:8089"
+    environment:
+      - TZ=America/Chicago
+      # The address Jellyfin uses to reach this box (your server's LAN IP).
+      - BASE_URL=http://192.168.1.50:8089
+      # libx264 works everywhere. Switch to vaapi (and uncomment devices) to
+      # use the i3-6100T's Quick Sync encoder and save CPU.
+      - ENCODER=libx264
+      # nearby = pre-resolve channels next to the ones you've watched recently
+      # all    = pre-resolve every channel (fastest tuning, most YouTube lookups)
+      # none   = only resolve when you tune in
+      - WARM_MODE=nearby
+      - WARM_RADIUS=2
+    volumes:
+      - ./ytch-bridge/data:/data     # schedule + title cache, a few MB
+    # devices:
+    #   - /dev/dri:/dev/dri
