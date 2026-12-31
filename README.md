@@ -5,7 +5,7 @@ Watch YTCH's curated channels (https://ytch.tv) as Live TV in Jellyfin.
 - **M3U playlist** with all of YTCH's channels (40 right now), numbered like YTCH.
 - **XMLTV guide** with real video titles, creators and thumbnails.
 - **Live, in sync with YTCH**: tuning in drops you into whatever is airing at that moment.
-- **On demand only**: nothing streams unless someone is watching, and each channel stops about 20 s after its last viewer leaves.
+- **On demand only**: nothing streams unless someone is watching. The last 2 channels you left keep running for 90 s so flipping back is instant; everything else stops right away.
 - **No downloads**: video streams from YouTube through ffmpeg to Jellyfin. Disk use is a few MB of cache.
 - **Fast channel flipping**: stream URLs are cached for hours, and channels near the ones you watch are resolved ahead of time.
 
@@ -83,7 +83,8 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 | `WARM_MODE` | `nearby` | `nearby`, `all` or `none` (see below) |
 | `WARM_RADIUS` | `2` | How many channels either side of a watched channel to pre-resolve |
 | `WARM_RECENT_HOURS` | `3` | How long a watched channel counts as "recent" for warming |
-| `IDLE_GRACE_SECONDS` | `20` | How long a channel keeps running after the last viewer leaves |
+| `IDLE_GRACE_SECONDS` | `90` | How long a channel keeps running after the last viewer leaves, so flipping back is instant |
+| `MAX_IDLE_CHANNELS` | `2` | How many channels with no viewers may keep running at once. Older ones stop right away, so channel surfing doesn't pile up streams |
 | `BURST_SECONDS` | `4` | Seconds of video sent as fast as possible on tune-in, to fill the player's buffer |
 | `EPG_FILL_HOURS` | `12` | How far ahead to pad the guide with placeholder blocks |
 | `YTDLP_COOKIES` | (empty) | Path to a cookies.txt, if YouTube starts asking to "confirm you're not a bot" |

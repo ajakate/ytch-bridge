@@ -81,7 +81,11 @@ YT_FALLBACK_CLIENT = _env("YTDLP_FALLBACK_CLIENT", "web_safari")
 WARM_MODE = _env("WARM_MODE", "nearby")  # none | nearby | all
 WARM_RADIUS = int(_env("WARM_RADIUS", "2"))
 WARM_RECENT_HOURS = float(_env("WARM_RECENT_HOURS", "3"))
-IDLE_GRACE = int(_env("IDLE_GRACE_SECONDS", "20"))
+# After the last viewer leaves, a channel keeps running this long so flipping
+# back is instant. Only the MAX_IDLE_CHANNELS most recently left channels are
+# kept; older idle ones stop at once, so channel surfing can't pile up ffmpegs.
+IDLE_GRACE = int(_env("IDLE_GRACE_SECONDS", "90"))
+MAX_IDLE_CHANNELS = int(_env("MAX_IDLE_CHANNELS", "2"))
 AUTO_UPDATE = _env("AUTO_UPDATE", "1") == "1"
 EPG_FILL_HOURS = float(_env("EPG_FILL_HOURS", "12"))
 FONT = _env("SLATE_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
@@ -565,9 +569,17 @@ class Session(threading.Thread):
         with self.lock:
             return len(self.clients)
 
+    def is_idle(self):
+        with self.lock:
+            return not self.clients
+
     def _idle_expired(self):
         with self.lock:
-            return not self.clients and time.time() - self.empty_since > IDLE_GRACE
+            if self.clients:
+                return False
+            if time.time() - self.empty_since > IDLE_GRACE:
+                return True
+        return not self.mgr.may_linger(self)
 
     def _broadcast(self, chunk):
         with self.lock:
@@ -758,20 +770,34 @@ class Manager:
         self.warm_pool = ThreadPoolExecutor(max_workers=2)
         self.warm_pending = set()
 
-    def get_session(self, num):
+    def tune(self, num):
+        """Attach a viewer to channel num, starting the channel if needed.
+        The viewer is attached before the channel starts, so a new channel
+        never sees itself as idle."""
         with self.lock:
             s = self.sessions.get(num)
-            if s is None or not s.is_alive() or s.stop_evt.is_set():
+            new = s is None or not s.is_alive() or s.stop_evt.is_set()
+            if new:
                 s = Session(num, self)
                 self.sessions[num] = s
+            running = s.bytes_out > 0
+            client = s.subscribe()
+            if new:
                 s.start()
             self.recent[num] = time.time()
-            return s
+            return s, client, running
 
     def session_ended(self, s):
         with self.lock:
             if self.sessions.get(s.num) is s:
                 del self.sessions[s.num]
+
+    def may_linger(self, session):
+        """True if this idle session is among the most recently left ones."""
+        with self.lock:
+            idle = [s for s in self.sessions.values() if s.is_alive() and s.is_idle()]
+        idle.sort(key=lambda s: s.empty_since, reverse=True)
+        return session in idle[:MAX_IDLE_CHANNELS]
 
     def active(self):
         with self.lock:
@@ -992,9 +1018,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, "text/plain", "not found\n", head)
 
     def _stream(self, num):
-        session = MGR.get_session(num)
-        client = session.subscribe()
-        log.info("ch%d: viewer connected (%s)", num, self.client_address[0])
+        session, client, warm = MGR.tune(num)
+        t_connect = time.time()
+        first = True
+        log.info("ch%d: viewer connected (%s)%s", num, self.client_address[0],
+                 ", channel already running" if warm else "")
         self.close_connection = True
         try:
             self.send_response(200)
@@ -1010,6 +1038,10 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     continue
                 self.wfile.write(chunk)
+                if first:
+                    first = False
+                    log.info("ch%d: first video sent %.1fs after tune-in", num,
+                             time.time() - t_connect)
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
