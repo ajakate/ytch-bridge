@@ -14,7 +14,7 @@ Watch YTCH's curated channels (https://ytch.tv) as Live TV in Jellyfin.
 YTCH publishes a rolling ~2 hour schedule at `https://ytch.tv/lists/list.json`. Every video has an absolute start time and a duration. ytch-bridge mirrors that schedule. When you tune in it:
 
 1. finds the video airing now and how far into it the channel is,
-2. gets a direct ≤480p stream URL with yt-dlp (or uses the cached one),
+2. gets a direct stream URL with yt-dlp (or uses the cached one). It prefers YouTube's 360p single-file format, which opens about twice as fast as separate video and audio streams, and falls back to ≤480p,
 3. starts ffmpeg at that offset and sends a 480p H.264/AAC MPEG-TS stream to Jellyfin,
 4. rolls straight into the next scheduled video when one ends, with continuous timestamps, so the player sees one unbroken channel.
 
@@ -90,6 +90,7 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 | `MAX_IDLE_CHANNELS` | `2` | How many channels with no viewers may keep running at once. Older ones stop right away, so channel surfing doesn't pile up streams |
 | `BURST_SECONDS` | `4` | Seconds of video sent as fast as possible on tune-in, to fill the player's buffer |
 | `EPG_FILL_HOURS` | `12` | How far ahead to pad the guide with placeholder blocks |
+| `YT_FORMAT` | `18/…` | yt-dlp format selector. The default prefers format 18 (360p, one file, fastest to open), then ≤480p |
 | `YTDLP_COOKIES` | (empty) | Path to a cookies.txt, if YouTube starts asking to "confirm you're not a bot" |
 | `YTDLP_PLAYER_CLIENT` | (empty) | Override yt-dlp's YouTube client list, e.g. `tv,web_safari` |
 | `YTDLP_FALLBACK_CLIENT` | `web_safari` | Client used to get a fresh link when YouTube refuses one (HTTP 403); the video is retried once before being skipped |
@@ -97,7 +98,7 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 
 ### Warming (fast channel switching)
 
-Getting a stream URL from YouTube takes about 2–4 seconds. That's most of the tune-in time. Cached URLs stay valid for hours, so a cached channel starts in about 1 second.
+Getting a stream URL from YouTube takes about 4–5 seconds. That's most of a cold tune-in. Cached URLs stay valid for hours and are saved in `/data/links.json`, so they survive restarts and updates, and a cached channel starts in about 1–2 seconds.
 
 - `nearby` (default): every 45 s, the bridge resolves "now playing" for any channel you're watching or watched in the last 3 hours, plus 2 channels either side. Flipping up and down is usually instant.
 - `all`: does the same for every channel. Every channel tunes fast once warmed, but it means near-constant YouTube lookups. Each lookup runs yt-dlp's JavaScript challenge solver, which is real CPU work: on a 2-core CPU (like an i3-6100T) this competes with the streams you're watching, and constant lookups can also get a home IP rate-limited. Use `nearby` on small machines.

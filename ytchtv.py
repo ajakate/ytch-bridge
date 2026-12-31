@@ -74,10 +74,11 @@ VIDEO_BITRATE = _env("VIDEO_BITRATE", "1500k")
 AUDIO_BITRATE = _env("AUDIO_BITRATE", "128k")
 BURST = float(_env("BURST_SECONDS", "4"))
 
-# Prefer H.264 <=480p (cheap to decode), fall back to anything <=480p.
+# Prefer format 18 (360p H.264+AAC in ONE file: one connection to open, so
+# tune-in is about twice as fast), then H.264 <=480p, then anything <=480p.
 YT_FORMAT = _env(
     "YT_FORMAT",
-    "bv*[height<=480][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b",
+    "18/bv*[height<=480][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b",
 )
 YT_COOKIES = _env("YTDLP_COOKIES", "")
 YT_PLAYER_CLIENT = _env("YTDLP_PLAYER_CLIENT", "")  # e.g. "tv,web_safari"
@@ -372,6 +373,29 @@ class Resolver:
         self.fg_sem = threading.Semaphore(3)  # viewers waiting: separate, so they never queue behind warming
         self.ydl_pool = {}
         self.stats = {"hits": 0, "misses": 0, "failures": 0}
+        # Links stay valid for hours, so keep them across restarts.
+        self.path = os.path.join(DATA_DIR, "links.json")
+        self.dirty = False
+        try:
+            with open(self.path) as f:
+                saved = json.load(f)
+            now = time.time()
+            self.cache = {v: (e, i) for v, (e, i) in saved.items() if e - now > 300}
+            if self.cache:
+                log.info("loaded %d cached stream links", len(self.cache))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def save(self):
+        with self.lock:
+            if not self.dirty:
+                return
+            self.dirty = False
+            snapshot = dict(self.cache)
+        try:
+            atomic_write_json(self.path, snapshot)
+        except OSError as e:
+            log.warning("could not save link cache: %s", e)
 
     @staticmethod
     def _expiry(url):
@@ -436,6 +460,7 @@ class Resolver:
                 exp = min(self._expiry(i["url"]) for i in inputs)
                 with self.lock:
                     self.cache[vid] = (exp, inputs)
+                    self.dirty = True
                     self.failed.pop(vid, None)
                 log.info("resolved %s in %.1fs%s", vid, time.time() - t0,
                          f" (client {client})" if client else "")
@@ -456,12 +481,14 @@ class Resolver:
     def invalidate(self, vid):
         with self.lock:
             self.cache.pop(vid, None)
+            self.dirty = True
 
     def prune(self):
         now = time.time()
         with self.lock:
             for k in [k for k, (exp, _) in self.cache.items() if exp < now]:
                 del self.cache[k]
+                self.dirty = True
             for k in [k for k, t in self.failed.items() if t < now]:
                 del self.failed[k]
                 self.errors.pop(k, None)
@@ -924,7 +951,13 @@ class Manager:
         self.resolver = Resolver()
         self.lock = threading.Lock()
         self.sessions = {}
-        self.recent = {}   # num -> last tuned time
+        self.recent = {}   # num -> last tuned time (kept across restarts for warming)
+        self.recent_path = os.path.join(DATA_DIR, "recent.json")
+        try:
+            with open(self.recent_path) as f:
+                self.recent = {int(k): float(v) for k, v in json.load(f).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.recent = {}
         # Background lookups run at low CPU priority (yt-dlp's JavaScript solver
         # inherits it), so they never slow down a stream someone is watching.
         self.warm_pool = ThreadPoolExecutor(max_workers=1, initializer=_lower_priority,
@@ -948,7 +981,12 @@ class Manager:
             if new:
                 s.start()
             self.recent[num] = time.time()
-            return s, client, running
+            recent = dict(self.recent)
+        try:
+            atomic_write_json(self.recent_path, recent)
+        except OSError:
+            pass
+        return s, client, running
 
     def session_ended(self, s):
         with self.lock:
@@ -1009,6 +1047,7 @@ class Manager:
         while True:
             try:
                 self.resolver.prune()
+                self.resolver.save()
                 t = self.schedule.now()
                 targets = self.warm_targets()
                 # Channels near what you watch first, then the rest.
@@ -1250,6 +1289,7 @@ def main():
     def shutdown(*_):
         for s in MGR.active().values():
             s.stop()
+        MGR.resolver.save()
         threading.Thread(target=srv.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
