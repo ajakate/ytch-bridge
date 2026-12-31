@@ -81,7 +81,7 @@ docker build -t ytch-bridge . && docker run --rm -p 8089:8089 -v $PWD/data:/data
    - File or URL: `http://<server-ip>:8089/epg.xml`
    - Enable it for all tuners/channels.
 3. **Make the guide refresh more often.** Jellyfin refreshes guide data once a day by default.
-   - With `channelsurfer`, the guide covers 12 hours (`GUIDE_HOURS`), so set **Dashboard → Scheduled Tasks → Refresh Guide** to **every 2–4 hours**. That also picks up playlist changes on the site.
+   - With `channelsurfer`, the guide covers 6 hours (`GUIDE_HOURS`), so set **Dashboard → Scheduled Tasks → Refresh Guide** to **every 1–2 hours**. That also picks up playlist changes on the site.
    - With `ytch`, YTCH only decides about an hour ahead, so set it to **every 30 minutes to 1 hour**. Beyond that the guide shows "More <channel>" placeholder blocks.
 4. Run **Refresh Guide** once by hand. The channels then show up under **Live TV**.
 
@@ -89,32 +89,102 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 
 ## Settings (environment variables)
 
-| Variable | Default | What it does |
-|---|---|---|
-| `SOURCE` | `channelsurfer` | `channelsurfer` (full 24 h guide, own schedule) or `ytch` (mirror ytch.tv live) |
-| `GUIDE_HOURS` | `12` | How far ahead the guide goes (channelsurfer). 12 h is about 2,600 entries across 49 channels; 24 h is about 5,200 and makes Jellyfin's guide slower to load |
-| `CHANNELSURFER_CHECK_MINUTES` | `10` | How often to check the site's version file for lineup changes |
-| `CHANNELSURFER_REFRESH_HOURS` | `2` | Re-download the lineup at least this often, even with no version change |
-| `BASE_URL` | from request | Address put in the M3U links, e.g. `http://192.168.1.50:8089` |
-| `ENCODER` | `libx264` | `libx264` (CPU) or `vaapi` (Intel Quick Sync, needs `/dev/dri`) |
-| `WIDTH` / `HEIGHT` / `FPS` | `854` / `480` / `30` | Output size. Every video is fitted to this with black bars as needed |
-| `VIDEO_BITRATE` / `AUDIO_BITRATE` | `1500k` / `128k` | Stream bitrates (about 0.75 GB per hour of watching) |
-| `VAAPI_LOW_POWER` | `auto` | Intel low-power encoder mode: `auto` (the startup test picks), `0` or `1` |
-| `VAAPI_RC` / `VAAPI_QP` | `auto` / `26` | Rate control: `vbr` (uses `VIDEO_BITRATE`) or `cqp` (fixed quality `VAAPI_QP`; works on Intel low-power encoders without HuC firmware). `auto` tries vbr, then cqp |
-| `X264_PRESET` | `veryfast` | Use `superfast` or `ultrafast` if CPU is tight |
-| `WARM_MODE` | `nearby` | `nearby`, `all` or `none` (see below) |
-| `WARM_RADIUS` | `2` | How many channels either side of a watched channel to pre-resolve |
-| `WARM_RECENT_HOURS` | `3` | How long a watched channel counts as "recent" for warming |
-| `WARM_NICE` / `NEXT_NICE` | `15` / `5` | CPU priority of background warming / of the next-video lookup on a watched channel (0 = normal, 19 = lowest) |
-| `IDLE_GRACE_SECONDS` | `90` | How long a channel keeps running after the last viewer leaves, so flipping back is instant |
-| `MAX_IDLE_CHANNELS` | `2` | How many channels with no viewers may keep running at once. Older ones stop right away, so channel surfing doesn't pile up streams |
-| `BURST_SECONDS` | `4` | Seconds of video sent as fast as possible on tune-in, to fill the player's buffer |
-| `EPG_FILL_HOURS` | `12` | How far ahead to pad the guide with placeholder blocks |
-| `YT_FORMAT` | `18/…` | yt-dlp format selector. The default prefers format 18 (360p, one file, fastest to open), then ≤480p |
-| `YTDLP_COOKIES` | (empty) | Path to a cookies.txt, if YouTube starts asking to "confirm you're not a bot" |
-| `YTDLP_PLAYER_CLIENT` | (empty) | Override yt-dlp's YouTube client list, e.g. `tv,web_safari` |
-| `YTDLP_FALLBACK_CLIENT` | `web_safari` | Client used to get a fresh link when YouTube refuses one (HTTP 403); the video is retried once before being skipped |
-| `AUTO_UPDATE` | `1` | Update yt-dlp on start and daily when idle (restarts the container if it changed) |
+### How to set them
+
+Settings go in the `environment:` list of the `ytch-bridge` service in your compose file, one `NAME=value` per line:
+
+```yaml
+services:
+  ytch-bridge:
+    image: ghcr.io/ajakate/ytch-bridge:latest
+    environment:
+      - TZ=America/Chicago
+      - BASE_URL=http://192.168.1.50:8089
+      - GUIDE_HOURS=6
+      - ENCODER=vaapi
+      - WARM_MODE=all
+```
+
+Anything you leave out uses its default. After changing a setting, apply it with:
+
+```bash
+docker-compose up -d ytch-bridge     # or: docker compose up -d ytch-bridge
+```
+
+Then check `http://<server-ip>:8089/status` or `docker logs ytch-bridge` to confirm.
+
+### Channel source and guide
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `SOURCE` | `channelsurfer` | `channelsurfer`, `ytch` | Where channels come from. `channelsurfer`: channelsurfer.tv's lineup, airing exactly what the website airs, with a full guide. `ytch`: mirror ytch.tv live (guide only knows about the next hour) |
+| `GUIDE_HOURS` | `6` | hours, e.g. `4`, `6`, `12`, `24` | How far ahead the guide goes (`channelsurfer`). More hours means a bigger guide that Jellyfin loads more slowly: about 1,300 entries for 6 h, 2,600 for 12 h, 5,200 for 24 h across 49 channels. Set Jellyfin's **Refresh Guide** task to run well within this (every 1–2 h for 6 h) |
+| `CHANNELSURFER_CHECK_MINUTES` | `10` | minutes | How often to check channelsurfer.tv's small version file; the lineup is downloaded again only when it changed |
+| `CHANNELSURFER_REFRESH_HOURS` | `2` | hours | Download the lineup again at least this often, even if the version didn't change |
+| `CHANNELSURFER_SITE` | `https://channelsurfer.tv` | URL | Site to read the lineup from (no need to change) |
+| `EPG_FILL_HOURS` | `12` | hours | `ytch` only: how far ahead to pad the guide with "More …" placeholder blocks after YTCH's known schedule |
+| `LIST_REFRESH_SECONDS` | `600` | seconds | How often the background loop refreshes the schedule (both sources) and looks up guide titles for `ytch` |
+| `YTCH_LIST_URL` | `https://ytch.tv/lists/list.json` | URL | `ytch` only: where YTCH's schedule is read from (no need to change) |
+
+### Network
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `BASE_URL` | (from the request) | URL, e.g. `http://192.168.1.50:8089` | Address written into the M3U channel links. Must be an address Jellyfin can reach, and should match the playlist URL you gave Jellyfin |
+| `PORT` | `8089` | port number | Port the bridge listens on inside the container. If you change it, change the `ports:` mapping too |
+| `TZ` | (UTC) | time zone, e.g. `America/Chicago` | Time zone for log timestamps. The guide itself is always correct regardless |
+
+### Video output
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `ENCODER` | `libx264` | `libx264`, `vaapi` | `libx264` encodes on the CPU. `vaapi` uses the GPU (Intel Quick Sync), which is far lighter on the CPU; needs `devices: - /dev/dri:/dev/dri`. If hardware encoding doesn't work, the bridge falls back to `libx264` automatically (see below) |
+| `WIDTH` / `HEIGHT` | `854` / `480` | pixels, e.g. `640` / `360` | Output picture size. Every video is fitted to it with black bars as needed |
+| `FPS` | `30` | frames per second | Output frame rate |
+| `VIDEO_BITRATE` | `1500k` | e.g. `1000k`, `2500k` | Video bitrate for `libx264`, and for `vaapi` in `vbr` mode |
+| `AUDIO_BITRATE` | `128k` | e.g. `96k`, `192k` | Audio bitrate (AAC stereo) |
+| `X264_PRESET` | `veryfast` | `ultrafast`, `superfast`, `veryfast`, `faster`, `fast` | `libx264` speed/quality trade-off. Faster presets use less CPU and look slightly blockier |
+| `BURST_SECONDS` | `4` | seconds | How far ahead of the player the stream is kept. Sent as fast as possible on tune-in and topped up after each video change, so playback never runs dry |
+| `SLATE_FONT` | DejaVu Sans Bold | path to a `.ttf` | Font for the "We'll be right back" / "Technical difficulties" cards |
+
+### Hardware encoding (`ENCODER=vaapi`)
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `VAAPI_DEVICE` | `/dev/dri/renderD128` | device path | GPU device to use |
+| `VAAPI_LOW_POWER` | `auto` | `auto`, `0`, `1` | Intel's low-power encoder mode. `auto` lets the startup test pick |
+| `VAAPI_RC` | `auto` | `auto`, `vbr`, `cqp` | Rate control. `vbr` targets `VIDEO_BITRATE`; `cqp` encodes at a fixed quality (`VAAPI_QP`) and works on Intel low-power encoders without extra firmware. `auto` tries `vbr`, then `cqp` |
+| `VAAPI_QP` | `26` | `18`–`36` (lower = better quality, bigger stream) | Quality level for `cqp` |
+| `LIBVA_DRIVER_NAME` | (auto) | `iHD`, `i965` | Force a specific Intel driver. Usually leave unset; `i965` can crash on current systems |
+
+### Channel switching speed
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `WARM_MODE` | `nearby` | `nearby`, `all`, `none` | Which channels get their stream links looked up ahead of time (see "Warming" below) |
+| `WARM_RADIUS` | `2` | number of channels | `nearby`: how many channels either side of a watched channel to keep warm |
+| `WARM_RECENT_HOURS` | `3` | hours | `nearby`: how long a channel you watched counts as "recent" |
+| `WARM_NICE` | `15` | `0` (normal) – `19` (lowest) | CPU priority of background warming lookups |
+| `NEXT_NICE` | `5` | `0` – `19` | CPU priority of looking up the next video on a channel someone is watching |
+| `IDLE_GRACE_SECONDS` | `90` | seconds | How long a channel keeps running after its last viewer leaves, so flipping back is instant |
+| `MAX_IDLE_CHANNELS` | `2` | number | How many channels with no viewers may keep running at once. Older idle ones stop right away. Each one that keeps running costs CPU and about 0.7 GB/hour of download |
+
+### YouTube
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `YT_FORMAT` | `18/bv*[height<=480][vcodec^=avc1]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b` | yt-dlp format selector | Which YouTube stream to use. The default prefers format 18 (360p, video and audio in one file: fastest to open), then ≤480p |
+| `YTDLP_PLAYER_CLIENT` | (yt-dlp's default) | comma-separated clients, e.g. `tv`, `tv,web_safari` | Which YouTube clients yt-dlp asks for streams. A single client can make lookups faster |
+| `YTDLP_FALLBACK_CLIENT` | `web_safari` | a yt-dlp client name, or empty to disable | Client used when a lookup fails or YouTube refuses a link (HTTP 403). A refused video is retried with a fresh link, then with this client, before being skipped |
+| `YTDLP_COOKIES` | (none) | path inside the container, e.g. `/data/cookies.txt` | A YouTube cookies.txt, if YouTube starts asking to "confirm you're not a bot" |
+
+### Maintenance
+
+| Variable | Default | Options | What it does |
+|---|---|---|---|
+| `AUTO_UPDATE` | `1` | `1`, `0` | Update yt-dlp on start and once a day when nothing is playing (the container restarts itself if it changed) |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` | How much goes into `docker logs` |
+| `DATA_DIR` | `/data` | path inside the container | Where caches are kept (lineup, stream links, titles, recent channels). Keep it on the mounted volume |
 
 ### Warming (fast channel switching)
 
@@ -122,9 +192,9 @@ Getting a stream URL from YouTube takes about 4–5 seconds. That's most of a co
 
 - `nearby` (default): every 45 s, the bridge resolves "now playing" for any channel you're watching or watched in the last 3 hours, plus 2 channels either side. Flipping up and down is usually instant.
 - `all`: does the same for every channel. Every channel tunes fast once warmed, but it means near-constant YouTube lookups. Each lookup runs yt-dlp's JavaScript challenge solver, which is real CPU work: on a 2-core CPU (like an i3-6100T) this competes with the streams you're watching, and constant lookups can also get a home IP rate-limited. Use `nearby` on small machines.
+- `none`: only resolves on tune-in.
 
 Background lookups run one at a time at low CPU priority (`WARM_NICE`, default 15), so they yield to ffmpeg and Jellyfin.
-- `none`: only resolves on tune-in.
 
 For each warmed channel, both the video on now and the one on next are resolved, so a warmed channel stays fast across video changes. While you watch a channel, its next two videos are always resolved ahead of time, so moving from one video to the next has no lookup delay.
 

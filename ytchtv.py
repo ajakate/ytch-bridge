@@ -66,7 +66,7 @@ SOURCE = _env("SOURCE", "channelsurfer").lower()
 CS_SITE = _env("CHANNELSURFER_SITE", "https://channelsurfer.tv").rstrip("/")
 CS_CHECK = float(_env("CHANNELSURFER_CHECK_MINUTES", "10")) * 60   # tiny version check
 CS_REFRESH = float(_env("CHANNELSURFER_REFRESH_HOURS", "2")) * 3600  # full re-download at least this often
-GUIDE_HOURS = float(_env("GUIDE_HOURS", _env("PLAN_HOURS", "12")))
+GUIDE_HOURS = float(_env("GUIDE_HOURS", "6"))
 # channelsurfer.tv's own schedule: each channel loops its playlist in order,
 # starting at this moment (from the site's code: Date.UTC(2026, 0, 1)).
 CS_EPOCH = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()

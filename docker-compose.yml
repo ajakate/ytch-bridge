@@ -1,4 +1,4 @@
-# Add this service to your servarr compose file.
+# Add this service to your servarr compose file. Every setting is listed in README.md.
 # The image is built by GitHub Actions on every push to main.
 services:
   ytch-bridge:
@@ -11,6 +11,10 @@ services:
       - TZ=America/Chicago
       # The address Jellyfin uses to reach this box (your server's LAN IP).
       - BASE_URL=http://192.168.1.50:8089
+      # channelsurfer (default: same as channelsurfer.tv, full guide) or ytch
+      - SOURCE=channelsurfer
+      # how far ahead the guide goes; more hours = slower guide in Jellyfin
+      - GUIDE_HOURS=6
       # libx264 works everywhere. Switch to vaapi (and uncomment devices) to
       # use the i3-6100T's Quick Sync encoder and save CPU.
       - ENCODER=libx264
