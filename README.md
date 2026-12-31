@@ -4,7 +4,7 @@ Watch curated YouTube "TV channels" as Live TV in Jellyfin, with a real program 
 
 Two channel sources:
 
-- **`SOURCE=channelsurfer` (default)**: uses the full channel playlists from [channelsurfer.tv](https://channelsurfer.tv). The bridge plans its own 24-hour schedule per channel, so the guide shows real titles, creators and years all day, and always matches what actually plays. (The timing is the bridge's own: it won't air the same video at the same moment as the website.)
+- **`SOURCE=channelsurfer` (default)**: [channelsurfer.tv](https://channelsurfer.tv)'s channels, airing **exactly what the website airs, at the same moment**. The site's schedule is deterministic (each channel loops its playlist in order from a fixed start time), so the bridge reproduces it and can fill the guide with real titles, creators and years as far ahead as you like.
 - **`SOURCE=ytch`**: mirrors [YTCH](https://ytch.tv)'s live schedule, so channels match ytch.tv exactly. YTCH only decides about an hour ahead, so the guide shows real titles for roughly the next hour, then placeholders.
 
 What you get either way:
@@ -18,7 +18,12 @@ What you get either way:
 
 ## How it works
 
-**Schedule.** With `channelsurfer`, the bridge downloads `https://channelsurfer.tv/channels.json` (every channel's full playlist with titles and lengths) every 6 hours and plans `PLAN_HOURS` (24) ahead per channel. It shuffles each playlist without repeating a video until about half the playlist has aired since. Planned slots are saved to `/data/plan.json` and never rewritten, so the guide stays accurate when playlists change or the bridge restarts. Videos that turn out to be unplayable are skipped and not planned again for a day. Live streams in the playlists (no fixed length) are left out.
+**Schedule.** With `channelsurfer`, the bridge reads the channel lineup the website itself uses. The site ships it inside one of its JavaScript files, whose name changes with each site update, so the bridge finds it automatically. Every channel loops its playlist in order, starting at midnight UTC on 1 Jan 2026 (the same formula as the site's code), so what's on now, and the whole guide, follows directly from the lineup.
+
+- Every 10 minutes the bridge checks the site's tiny `channels-meta.json` version file, and downloads the lineup again when it changed (and at least every 2 hours). When the site updates its playlists, the bridge follows within minutes, staying in sync with the website.
+- If the site's code can't be read, the bridge falls back to `/channels.json` with the same formula. That file can be out of date, so the timing may then differ from the website; `/status` shows which one is in use (`lineup.origin`).
+- The lineup is cached in `/data`, so restarts don't need the site.
+- Unplayable videos (deleted, private) are skipped, and the channel moves to the next video.
 
 With `ytch`, the bridge mirrors YTCH's rolling schedule from `https://ytch.tv/lists/list.json`, where every video has an absolute start time and a duration.
 
@@ -76,7 +81,7 @@ docker build -t ytch-bridge . && docker run --rm -p 8089:8089 -v $PWD/data:/data
    - File or URL: `http://<server-ip>:8089/epg.xml`
    - Enable it for all tuners/channels.
 3. **Make the guide refresh more often.** Jellyfin refreshes guide data once a day by default.
-   - With `channelsurfer`, the guide covers 24 hours, so every few hours is plenty: **Dashboard → Scheduled Tasks → Refresh Guide**, set an interval of **every 6 hours** (or keep daily).
+   - With `channelsurfer`, the guide covers 12 hours (`GUIDE_HOURS`), so set **Dashboard → Scheduled Tasks → Refresh Guide** to **every 2–4 hours**. That also picks up playlist changes on the site.
    - With `ytch`, YTCH only decides about an hour ahead, so set it to **every 30 minutes to 1 hour**. Beyond that the guide shows "More <channel>" placeholder blocks.
 4. Run **Refresh Guide** once by hand. The channels then show up under **Live TV**.
 
@@ -87,8 +92,9 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 | Variable | Default | What it does |
 |---|---|---|
 | `SOURCE` | `channelsurfer` | `channelsurfer` (full 24 h guide, own schedule) or `ytch` (mirror ytch.tv live) |
-| `PLAN_HOURS` | `24` | How far ahead to plan and show in the guide (channelsurfer) |
-| `CHANNELSURFER_REFRESH_HOURS` | `6` | How often to re-download the channelsurfer playlists |
+| `GUIDE_HOURS` | `12` | How far ahead the guide goes (channelsurfer). 12 h is about 2,600 entries across 49 channels; 24 h is about 5,200 and makes Jellyfin's guide slower to load |
+| `CHANNELSURFER_CHECK_MINUTES` | `10` | How often to check the site's version file for lineup changes |
+| `CHANNELSURFER_REFRESH_HOURS` | `2` | Re-download the lineup at least this often, even with no version change |
 | `BASE_URL` | from request | Address put in the M3U links, e.g. `http://192.168.1.50:8089` |
 | `ENCODER` | `libx264` | `libx264` (CPU) or `vaapi` (Intel Quick Sync, needs `/dev/dri`) |
 | `WIDTH` / `HEIGHT` / `FPS` | `854` / `480` / `30` | Output size. Every video is fitted to this with black bars as needed |

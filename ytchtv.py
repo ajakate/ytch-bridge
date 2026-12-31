@@ -63,9 +63,13 @@ DATA_DIR = _env("DATA_DIR", "/data")
 #                  24 h schedule, so the guide shows real titles all day.
 #   ytch:          mirror YTCH's live schedule (only ~1 h of guide is known).
 SOURCE = _env("SOURCE", "channelsurfer").lower()
-CS_URL = _env("CHANNELSURFER_URL", "https://channelsurfer.tv/channels.json")
-CS_REFRESH = float(_env("CHANNELSURFER_REFRESH_HOURS", "6")) * 3600
-PLAN_HOURS = float(_env("PLAN_HOURS", "24"))
+CS_SITE = _env("CHANNELSURFER_SITE", "https://channelsurfer.tv").rstrip("/")
+CS_CHECK = float(_env("CHANNELSURFER_CHECK_MINUTES", "10")) * 60   # tiny version check
+CS_REFRESH = float(_env("CHANNELSURFER_REFRESH_HOURS", "2")) * 3600  # full re-download at least this often
+GUIDE_HOURS = float(_env("GUIDE_HOURS", _env("PLAN_HOURS", "12")))
+# channelsurfer.tv's own schedule: each channel loops its playlist in order,
+# starting at this moment (from the site's code: Date.UTC(2026, 0, 1)).
+CS_EPOCH = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
 LIST_URL = _env("YTCH_LIST_URL", "https://ytch.tv/lists/list.json")
 LIST_REFRESH = int(_env("LIST_REFRESH_SECONDS", "600"))
 
@@ -280,11 +284,80 @@ class Schedule:
         pass
 
 
+def http_get_text(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def _js_array_at(s, i):
+    """Return the JavaScript array literal starting at s[i] == '['."""
+    depth, j, in_str, q = 0, i, False, ""
+    while j < len(s):
+        c = s[j]
+        if in_str:
+            if c == "\\":
+                j += 2
+                continue
+            if c == q:
+                in_str = False
+        elif c in "\"'`":
+            in_str, q = True, c
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return s[i:j + 1]
+        j += 1
+    raise ValueError("unterminated array")
+
+
+def _js_to_json(t):
+    """Convert a minified JS object/array literal (unquoted keys, !0/!1) to data."""
+    out, i, n = [], 0, len(t)
+    key_re = re.compile(r"[A-Za-z_$][\w$]*")
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j, buf = i + 1, []
+            while t[j] != c:
+                if t[j] == "\\":
+                    buf.append(t[j:j + 2])
+                    j += 2
+                    continue
+                buf.append(t[j])
+                j += 1
+            body = "".join(buf)
+            if c == "'":
+                body = body.replace("\\'", "'").replace('"', '\\"')
+            body = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: "\\u00" + m.group(1), body)
+            out.append('"' + body + '"')
+            i = j + 1
+            continue
+        if c == "!" and i + 1 < n and t[i + 1] in "01":
+            out.append("true" if t[i + 1] == "0" else "false")
+            i += 2
+            continue
+        m = key_re.match(t, i)
+        if m and m.end() < n and t[m.end()] == ":" and out and out[-1].rstrip()[-1:] in "{,":
+            out.append('"' + m.group(0) + '"')
+            i = m.end()
+            continue
+        out.append(c)
+        i += 1
+    return json.loads("".join(out))
+
+
 class PlannedSchedule:
-    """channelsurfer.tv source: download every channel's full playlist and plan
-    PLAN_HOURS of schedule per channel ourselves. Planned slots are saved and
-    never rewritten, so the guide always matches what will actually air, even
-    when the playlists change."""
+    """channelsurfer.tv source, reproducing the site's own schedule exactly.
+
+    The site ships its channel lineup inside one of its JavaScript chunks, and
+    every channel simply loops its playlist in order starting at CS_EPOCH. So
+    what's on at any moment (and the whole guide) follows from the lineup. We
+    find that chunk, parse the lineup, and use the same formula. If the site's
+    code can't be read, /channels.json is used instead (same formula; it can be
+    out of date, so the timing may then differ from the website)."""
 
     id_prefix = "cs"
     group = "Channel Surfer"
@@ -293,30 +366,27 @@ class PlannedSchedule:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.channels = {}       # num -> {"name": str, "videos": {vid: meta}}
-        self.plan = {}           # num -> [entry, ...] in time order
-        self.bad = {}            # vid -> until (unplayable videos, skipped when planning)
+        self.channels = {}       # num -> {"name", "videos": [meta...], "total"}
+        self.meta_by_id = {}
+        self.version = None
+        self.origin = None       # "site code" | "channels.json"
+        self.chunk_hint = None   # last chunk path that held the lineup
         self.time_offset = 0.0
-        self.last_fetch = 0.0    # last successful playlist download
+        self.last_fetch = 0.0    # last successful lineup download
+        self.last_check = 0.0
         self.last_attempt = 0.0
-        self.rng = __import__("random").Random()
-        self.list_path = os.path.join(DATA_DIR, "channelsurfer.json")
-        self.plan_path = os.path.join(DATA_DIR, "plan.json")
+        self.cache = {}
+        self.path = os.path.join(DATA_DIR, "channelsurfer_lineup.json")
+        os.makedirs(DATA_DIR, exist_ok=True)
         try:
-            with open(self.list_path) as f:
-                self._load(json.load(f))
-            self.last_fetch = os.path.getmtime(self.list_path)
-            log.info("loaded cached playlists (%d channels)", len(self.channels))
-        except (OSError, ValueError, TypeError):
-            pass
-        try:
-            with open(self.plan_path) as f:
+            with open(self.path) as f:
                 saved = json.load(f)
-            self.plan = {int(k): v for k, v in saved.get("plan", {}).items()}
-            self.bad = {k: float(v) for k, v in saved.get("bad", {}).items()}
-        except (OSError, ValueError, TypeError, AttributeError):
+            self._load(saved["data"], saved.get("version"), saved.get("origin"))
+            self.chunk_hint = saved.get("chunk")
+            self.last_fetch = float(saved.get("fetched", 0))
+            log.info("loaded cached lineup (%d channels, version %s)", len(self.channels), self.version)
+        except (OSError, ValueError, TypeError, KeyError):
             pass
-        self.extend()
 
     def now(self):
         return time.time()
@@ -324,109 +394,154 @@ class PlannedSchedule:
     def to_wall(self, ts):
         return ts
 
-    def _load(self, data):
-        channels = {}
+    def _load(self, data, version, origin):
+        channels, by_id = {}, {}
         for ch in data if isinstance(data, list) else []:
             try:
                 num = int(ch["number"])
             except (KeyError, TypeError, ValueError):
                 continue
-            vids = {}
+            vids = []
             for v in ch.get("videos") or []:
-                vid, dur = v.get("id"), v.get("durationSec")
-                if not (isinstance(vid, str) and len(vid) == 11):
-                    continue
+                vid = v.get("id")
                 try:
-                    dur = int(dur)
+                    dur = int(v.get("durationSec"))
                 except (TypeError, ValueError):
                     continue
-                if dur <= 0:            # live streams have no length: not supported
+                if not (isinstance(vid, str) and len(vid) == 11) or dur <= 0:
                     continue
-                vids[vid] = {"title": v.get("title"), "author": v.get("channelName"),
-                             "year": v.get("year"), "duration": dur}
+                m = {"id": vid, "title": v.get("title"), "author": v.get("channelName"),
+                     "year": v.get("year"), "duration": dur}
+                vids.append(m)
+                by_id.setdefault(vid, m)
             if vids:
-                channels[num] = {"name": ch.get("name") or f"Channel {num}", "videos": vids}
-        if channels:
-            with self.lock:
-                self.channels = channels
+                channels[num] = {"name": ch.get("name") or f"Channel {num}", "videos": vids,
+                                 "total": sum(v["duration"] for v in vids)}
+        if not channels:
+            raise ValueError("lineup has no usable channels")
+        with self.lock:
+            self.channels, self.meta_by_id = channels, by_id
+            self.version, self.origin = version, origin
+            self.cache = {}
+
+    # ---- getting the lineup -------------------------------------------------
+    def _remote_version(self):
+        try:
+            return http_get_json(f"{CS_SITE}/channels-meta.json", timeout=15).get("version")
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _lineup_from_site(self):
+        """Find the JS chunk holding the lineup and parse it."""
+        page = http_get_text(f"{CS_SITE}/")
+        paths = re.findall(r'/_next/static/chunks/[\w./-]+\.js', page)
+        runtime = next((p for p in paths if "/webpack-" in p), None)
+        if runtime:
+            rt = http_get_text(CS_SITE + runtime)
+            paths += ["/_next/" + p for p in re.findall(r'static/chunks/[\w./-]+\.js', rt)]
+        seen, ordered = set(), []
+        for p in ([self.chunk_hint] if self.chunk_hint else []) + paths:
+            if p and p not in seen:
+                seen.add(p)
+                ordered.append(p)
+        for p in ordered[:60]:
+            try:
+                js = http_get_text(CS_SITE + p)
+            except Exception:  # noqa: BLE001
+                continue
+            k = js.find('[{id:"ch-')
+            if k < 0 or "durationSec" not in js:
+                continue
+            data = _js_to_json(_js_array_at(js, k))
+            vm = re.search(r'="([0-9a-f]{8,})",\w="\d{4}-\d\d-\d\dT', js[max(0, k - 400):k])
+            return data, (vm.group(1) if vm else None), p
+        raise ValueError("lineup not found in the site's scripts")
 
     def fetch(self):
-        """Download playlists if due (every CHANNELSURFER_REFRESH_HOURS), then
-        extend every channel's plan to PLAN_HOURS ahead."""
-        if not self.channels or time.time() - self.last_fetch > CS_REFRESH:
-            self.last_attempt = time.time()
-            data = http_get_json(CS_URL, timeout=30)
-            self._load(data)
-            self.last_fetch = time.time()
-            try:
-                atomic_write_json(self.list_path, data)
-            except OSError as e:
-                log.warning("could not cache playlists: %s", e)
-            log.info("playlists refreshed: %d channels, %d videos", len(self.channels),
-                     sum(len(c["videos"]) for c in self.channels.values()))
-        self.extend()
+        """Check the site's version often (tiny file); download the lineup when it
+        changed, or at least every CHANNELSURFER_REFRESH_HOURS."""
+        now = time.time()
+        if self.channels and now - self.last_check < CS_CHECK:
+            return
+        self.last_check = now
+        remote = self._remote_version()
+        due = (not self.channels or now - self.last_fetch > CS_REFRESH
+               or (remote and remote != self.version) or self.origin != "site code")
+        if not due:
+            return
+        self.last_attempt = now
+        try:
+            data, version, chunk = self._lineup_from_site()
+            origin = "site code"
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not read the lineup from channelsurfer.tv's code (%s); "
+                        "using channels.json", e)
+            data, version, chunk = http_get_json(f"{CS_SITE}/channels.json", timeout=30), remote, None
+            origin = "channels.json"
+        self._load(data, version or remote, origin)
+        self.chunk_hint = chunk or self.chunk_hint
+        self.last_fetch = time.time()
+        try:
+            atomic_write_json(self.path, {"data": data, "version": self.version, "origin": origin,
+                                          "chunk": self.chunk_hint, "fetched": self.last_fetch})
+        except OSError as e:
+            log.warning("could not cache lineup: %s", e)
+        log.info("lineup updated from %s: %d channels, %d videos (version %s)", origin,
+                 len(self.channels), sum(len(c["videos"]) for c in self.channels.values()),
+                 self.version)
 
     def fetch_if_due(self, min_gap=30):
         if time.time() - self.last_attempt < min_gap:
             return False
         try:
-            self.last_attempt = time.time()
+            self.last_check = 0
             self.fetch()
             return True
         except Exception as e:  # noqa: BLE001
-            log.warning("playlist fetch failed: %s", e)
-            self.extend()
+            log.warning("lineup fetch failed: %s", e)
             return False
 
-    def _pick(self, num, entries):
-        vids = self.channels[num]["videos"]
+    # ---- the schedule (channelsurfer.tv's formula) --------------------------
+    def entries(self, num):
+        """Everything airing from 3 h ago to GUIDE_HOURS ahead, in order."""
         now = time.time()
-        usable = [v for v in vids if self.bad.get(v, 0) < now] or list(vids)
-        # Don't repeat a video until about half the playlist has aired since.
-        k = max(1, min(len(usable) - 1, len(usable) // 2))
-        recent = {e["id"] for e in entries[-k:]}
-        choices = [v for v in usable if v not in recent] or usable
-        return self.rng.choice(choices)
+        bucket = int(now // 300)
+        key = (num, bucket, self.version, self.origin)
+        with self.lock:
+            hit = self.cache.get(key)
+            ch = self.channels.get(num)
+        if hit is not None:
+            return [dict(e) for e in hit]
+        if not ch or ch["total"] <= 0:
+            return []
+        t0 = bucket * 300 - 3 * 3600
+        t1 = bucket * 300 + 300 + GUIDE_HOURS * 3600
+        vids, total = ch["videos"], ch["total"]
+        u = int(t0 - CS_EPOCH)
+        d = u % total
+        acc, m = 0, 0
+        for m, v in enumerate(vids):
+            if acc + v["duration"] > d:
+                break
+            acc += v["duration"]
+        p = CS_EPOCH + (u - (d - acc))
+        out = []
+        while p < t1:
+            v = vids[m]
+            out.append({"id": v["id"], "start": int(p), "duration": v["duration"],
+                        "source": v.get("author") or ""})
+            p += v["duration"]
+            m = (m + 1) % len(vids)
+        with self.lock:
+            self.cache = {k: x for k, x in self.cache.items() if k[1] == bucket}
+            self.cache[key] = out
+        return [dict(e) for e in out]
 
     def extend(self):
-        now = time.time()
-        horizon = now + PLAN_HOURS * 3600
-        added = 0
-        with self.lock:
-            for num, ch in self.channels.items():
-                entries = self.plan.setdefault(num, [])
-                # forget slots that ended more than 3 h ago
-                while entries and entries[0]["start"] + entries[0]["duration"] < now - 3 * 3600:
-                    entries.pop(0)
-                if entries:
-                    t = entries[-1]["start"] + entries[-1]["duration"]
-                    if t < now:          # bridge was off for a while: restart the plan now
-                        t = now
-                else:
-                    t = None
-                while (t or now) < horizon:
-                    vid = self._pick(num, entries)
-                    meta = ch["videos"][vid]
-                    if t is None:
-                        # First fill: start part-way into a video, like real TV.
-                        t = now - self.rng.uniform(0, meta["duration"] * 0.8)
-                    entries.append({"id": vid, "start": int(t), "duration": meta["duration"],
-                                    "source": meta.get("author") or ""})
-                    t = int(t) + meta["duration"]
-                    added += 1
-            for num in [n for n in self.plan if n not in self.channels]:
-                del self.plan[num]
-            snapshot = {"plan": self.plan, "bad": self.bad}
-        if added:
-            try:
-                atomic_write_json(self.plan_path, snapshot)
-            except OSError as e:
-                log.warning("could not save plan: %s", e)
+        pass
 
     def mark_bad(self, vid):
-        """A video that won't play: don't plan it again for a day."""
-        with self.lock:
-            self.bad[vid] = time.time() + 86400
+        pass   # the schedule is the site's; an unplayable video is just skipped
 
     def channel_nums(self):
         with self.lock:
@@ -440,10 +555,6 @@ class PlannedSchedule:
     def display_name(self, num):
         return self.name(num)
 
-    def entries(self, num):
-        with self.lock:
-            return [dict(e) for e in self.plan.get(num, [])]
-
     def current(self, num, t=None):
         t = self.now() if t is None else t
         for e in self.entries(num):
@@ -452,21 +563,14 @@ class PlannedSchedule:
         return None
 
     def all_ids(self):
-        with self.lock:
-            return {e["id"] for es in self.plan.values() for e in es}
+        ids = set()
+        for n in self.channel_nums():
+            ids.update(e["id"] for e in self.entries(n))
+        return ids
 
     def meta(self, vid):
         with self.lock:
-            for c in self.channels.values():
-                m = c["videos"].get(vid)
-                if m:
-                    return m
-        return None
-
-
-# --------------------------------------------------------------------------
-# Titles for the guide (YouTube oEmbed, no API key needed)
-# --------------------------------------------------------------------------
+            return self.meta_by_id.get(vid)
 
 
 class Titles:
@@ -1413,6 +1517,9 @@ class Manager:
             "schedule_age_s": round(time.time() - self.schedule.last_fetch) if self.schedule.last_fetch else None,
             "clock_offset_s": round(self.schedule.time_offset, 1),
             "encoder": ENCODER,
+            "source": SOURCE,
+            "lineup": {"origin": getattr(self.schedule, "origin", None),
+                       "version": getattr(self.schedule, "version", None)},
             "load": _load(),
             "yt_dlp": yt_dlp.version.__version__,
             "resolver": dict(self.resolver.stats, cached=len(self.resolver.cache),
