@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-ytch-bridge: mirror YTCH (https://ytch.tv) channels as live TV for Jellyfin.
+ytch-bridge: curated YouTube "TV channels" as live TV for Jellyfin.
+
+Sources: channelsurfer.tv full playlists (default; the bridge plans its own 24 h
+schedule so the guide is complete) or a live mirror of YTCH (https://ytch.tv).
 
 Endpoints
   /playlist.m3u      M3U tuner list for Jellyfin (one entry per YTCH channel)
@@ -55,6 +58,14 @@ def _env(name, default):
 PORT = int(_env("PORT", "8089"))
 BASE_URL = _env("BASE_URL", "").rstrip("/")
 DATA_DIR = _env("DATA_DIR", "/data")
+# Where channels come from:
+#   channelsurfer: full playlists from channelsurfer.tv; the bridge plans its own
+#                  24 h schedule, so the guide shows real titles all day.
+#   ytch:          mirror YTCH's live schedule (only ~1 h of guide is known).
+SOURCE = _env("SOURCE", "channelsurfer").lower()
+CS_URL = _env("CHANNELSURFER_URL", "https://channelsurfer.tv/channels.json")
+CS_REFRESH = float(_env("CHANNELSURFER_REFRESH_HOURS", "6")) * 3600
+PLAN_HOURS = float(_env("PLAN_HOURS", "24"))
 LIST_URL = _env("YTCH_LIST_URL", "https://ytch.tv/lists/list.json")
 LIST_REFRESH = int(_env("LIST_REFRESH_SECONDS", "600"))
 
@@ -252,6 +263,205 @@ class Schedule:
     def all_ids(self):
         with self.lock:
             return {e["id"] for c in self.channels.values() for e in c["entries"].values()}
+
+    # Interface shared with PlannedSchedule
+    id_prefix = "ytch"
+    group = "YTCH"
+    source_url = "https://ytch.tv"
+    fills_guide = False
+
+    def display_name(self, num):
+        return self.name(num).title()      # YTCH names are lower case
+
+    def meta(self, vid):
+        return None                         # titles come from the Titles lookup
+
+    def mark_bad(self, vid):
+        pass
+
+
+class PlannedSchedule:
+    """channelsurfer.tv source: download every channel's full playlist and plan
+    PLAN_HOURS of schedule per channel ourselves. Planned slots are saved and
+    never rewritten, so the guide always matches what will actually air, even
+    when the playlists change."""
+
+    id_prefix = "cs"
+    group = "Channel Surfer"
+    source_url = "https://channelsurfer.tv"
+    fills_guide = True
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.channels = {}       # num -> {"name": str, "videos": {vid: meta}}
+        self.plan = {}           # num -> [entry, ...] in time order
+        self.bad = {}            # vid -> until (unplayable videos, skipped when planning)
+        self.time_offset = 0.0
+        self.last_fetch = 0.0    # last successful playlist download
+        self.last_attempt = 0.0
+        self.rng = __import__("random").Random()
+        self.list_path = os.path.join(DATA_DIR, "channelsurfer.json")
+        self.plan_path = os.path.join(DATA_DIR, "plan.json")
+        try:
+            with open(self.list_path) as f:
+                self._load(json.load(f))
+            self.last_fetch = os.path.getmtime(self.list_path)
+            log.info("loaded cached playlists (%d channels)", len(self.channels))
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            with open(self.plan_path) as f:
+                saved = json.load(f)
+            self.plan = {int(k): v for k, v in saved.get("plan", {}).items()}
+            self.bad = {k: float(v) for k, v in saved.get("bad", {}).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        self.extend()
+
+    def now(self):
+        return time.time()
+
+    def to_wall(self, ts):
+        return ts
+
+    def _load(self, data):
+        channels = {}
+        for ch in data if isinstance(data, list) else []:
+            try:
+                num = int(ch["number"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            vids = {}
+            for v in ch.get("videos") or []:
+                vid, dur = v.get("id"), v.get("durationSec")
+                if not (isinstance(vid, str) and len(vid) == 11):
+                    continue
+                try:
+                    dur = int(dur)
+                except (TypeError, ValueError):
+                    continue
+                if dur <= 0:            # live streams have no length: not supported
+                    continue
+                vids[vid] = {"title": v.get("title"), "author": v.get("channelName"),
+                             "year": v.get("year"), "duration": dur}
+            if vids:
+                channels[num] = {"name": ch.get("name") or f"Channel {num}", "videos": vids}
+        if channels:
+            with self.lock:
+                self.channels = channels
+
+    def fetch(self):
+        """Download playlists if due (every CHANNELSURFER_REFRESH_HOURS), then
+        extend every channel's plan to PLAN_HOURS ahead."""
+        if not self.channels or time.time() - self.last_fetch > CS_REFRESH:
+            self.last_attempt = time.time()
+            data = http_get_json(CS_URL, timeout=30)
+            self._load(data)
+            self.last_fetch = time.time()
+            try:
+                atomic_write_json(self.list_path, data)
+            except OSError as e:
+                log.warning("could not cache playlists: %s", e)
+            log.info("playlists refreshed: %d channels, %d videos", len(self.channels),
+                     sum(len(c["videos"]) for c in self.channels.values()))
+        self.extend()
+
+    def fetch_if_due(self, min_gap=30):
+        if time.time() - self.last_attempt < min_gap:
+            return False
+        try:
+            self.last_attempt = time.time()
+            self.fetch()
+            return True
+        except Exception as e:  # noqa: BLE001
+            log.warning("playlist fetch failed: %s", e)
+            self.extend()
+            return False
+
+    def _pick(self, num, entries):
+        vids = self.channels[num]["videos"]
+        now = time.time()
+        usable = [v for v in vids if self.bad.get(v, 0) < now] or list(vids)
+        # Don't repeat a video until about half the playlist has aired since.
+        k = max(1, min(len(usable) - 1, len(usable) // 2))
+        recent = {e["id"] for e in entries[-k:]}
+        choices = [v for v in usable if v not in recent] or usable
+        return self.rng.choice(choices)
+
+    def extend(self):
+        now = time.time()
+        horizon = now + PLAN_HOURS * 3600
+        added = 0
+        with self.lock:
+            for num, ch in self.channels.items():
+                entries = self.plan.setdefault(num, [])
+                # forget slots that ended more than 3 h ago
+                while entries and entries[0]["start"] + entries[0]["duration"] < now - 3 * 3600:
+                    entries.pop(0)
+                if entries:
+                    t = entries[-1]["start"] + entries[-1]["duration"]
+                    if t < now:          # bridge was off for a while: restart the plan now
+                        t = now
+                else:
+                    t = None
+                while (t or now) < horizon:
+                    vid = self._pick(num, entries)
+                    meta = ch["videos"][vid]
+                    if t is None:
+                        # First fill: start part-way into a video, like real TV.
+                        t = now - self.rng.uniform(0, meta["duration"] * 0.8)
+                    entries.append({"id": vid, "start": int(t), "duration": meta["duration"],
+                                    "source": meta.get("author") or ""})
+                    t = int(t) + meta["duration"]
+                    added += 1
+            for num in [n for n in self.plan if n not in self.channels]:
+                del self.plan[num]
+            snapshot = {"plan": self.plan, "bad": self.bad}
+        if added:
+            try:
+                atomic_write_json(self.plan_path, snapshot)
+            except OSError as e:
+                log.warning("could not save plan: %s", e)
+
+    def mark_bad(self, vid):
+        """A video that won't play: don't plan it again for a day."""
+        with self.lock:
+            self.bad[vid] = time.time() + 86400
+
+    def channel_nums(self):
+        with self.lock:
+            return sorted(self.channels)
+
+    def name(self, num):
+        with self.lock:
+            c = self.channels.get(num)
+            return c["name"] if c else f"Channel {num}"
+
+    def display_name(self, num):
+        return self.name(num)
+
+    def entries(self, num):
+        with self.lock:
+            return [dict(e) for e in self.plan.get(num, [])]
+
+    def current(self, num, t=None):
+        t = self.now() if t is None else t
+        for e in self.entries(num):
+            if e["start"] <= t < e["start"] + e["duration"]:
+                return e
+        return None
+
+    def all_ids(self):
+        with self.lock:
+            return {e["id"] for es in self.plan.values() for e in es}
+
+    def meta(self, vid):
+        with self.lock:
+            for c in self.channels.values():
+                m = c["videos"].get(vid)
+                if m:
+                    return m
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -847,6 +1057,7 @@ class Session(threading.Thread):
                     inputs = self.mgr.resolver.get(e["id"], need_seconds=remaining)
                 except ResolveError:
                     self.skip.add(e["id"])
+                    self.mgr.schedule.mark_bad(e["id"])
                     ts_offset += self._run_ffmpeg(
                         build_slate_cmd("Technical difficulties", ts_offset, 4), 4, ts_offset) + 0.05
                     continue
@@ -973,7 +1184,8 @@ class Session(threading.Thread):
 class Manager:
     def __init__(self):
         os.makedirs(DATA_DIR, exist_ok=True)
-        self.schedule = Schedule()
+        self.schedule = PlannedSchedule() if SOURCE == "channelsurfer" else Schedule()
+        log.info("channel source: %s", self.schedule.source_url)
         self.titles = Titles()
         self.resolver = Resolver()
         self.lock = threading.Lock()
@@ -1107,7 +1319,9 @@ class Manager:
             except Exception as e:  # noqa: BLE001
                 log.warning("schedule fetch failed: %s", e)
             try:
-                self.titles.prefetch(self.schedule.all_ids())
+                # Only look up titles the source doesn't already give us.
+                self.titles.prefetch({v for v in self.schedule.all_ids()
+                                      if not self.schedule.meta(v)})
             except Exception as e:  # noqa: BLE001
                 log.warning("title lookup failed: %s", e)
             time.sleep(LIST_REFRESH)
@@ -1138,10 +1352,11 @@ class Manager:
     # ---- outputs ----
     def m3u(self, base):
         lines = [f'#EXTM3U url-tvg="{base}/epg.xml" x-tvg-url="{base}/epg.xml"']
-        for n in self.schedule.channel_nums():
-            name = self.schedule.name(n).title()
-            lines.append(f'#EXTINF:-1 tvg-id="ytch.{n}" tvg-chno="{n}" tvg-name="{name}" '
-                         f'group-title="YTCH",{name}')
+        sch = self.schedule
+        for n in sch.channel_nums():
+            name = sch.display_name(n)
+            lines.append(f'#EXTINF:-1 tvg-id="{sch.id_prefix}.{n}" tvg-chno="{n}" tvg-name="{name}" '
+                         f'group-title="{sch.group}",{name}')
             lines.append(f"{base}/stream/{n}.ts")
         return "\n".join(lines) + "\n"
 
@@ -1150,28 +1365,33 @@ class Manager:
             return datetime.fromtimestamp(x, timezone.utc).strftime("%Y%m%d%H%M%S +0000")
         esc = html.escape
         out = ['<?xml version="1.0" encoding="UTF-8"?>',
-               '<tv generator-info-name="ytch-bridge" source-info-url="https://ytch.tv">']
-        nums = self.schedule.channel_nums()
+               f'<tv generator-info-name="ytch-bridge" source-info-url="{self.schedule.source_url}">']
+        sch = self.schedule
+        p = sch.id_prefix
+        nums = sch.channel_nums()
         for n in nums:
-            out.append(f'  <channel id="ytch.{n}"><display-name>{esc(self.schedule.name(n).title())}'
+            out.append(f'  <channel id="{p}.{n}"><display-name>{esc(sch.display_name(n))}'
                        f'</display-name><display-name>{n}</display-name></channel>')
         for n in nums:
-            cat = esc(self.schedule.name(n).title())
-            entries = self.schedule.entries(n)
+            cat = esc(sch.display_name(n))
+            entries = sch.entries(n)
             for e in entries:
-                t = self.titles.get(e["id"]) or {}
+                t = sch.meta(e["id"]) or self.titles.get(e["id"]) or {}
                 title = t.get("title") or "YouTube video"
                 author = t.get("author") or ""
-                start = self.schedule.to_wall(e["start"])
+                year = t.get("year")
+                start = sch.to_wall(e["start"])
                 stop = start + e["duration"]
-                desc = f"{author} · youtube.com/watch?v={e['id']}" if author else \
-                    f"youtube.com/watch?v={e['id']}"
+                desc = " · ".join(str(x) for x in (author, year, f"youtube.com/watch?v={e['id']}") if x)
                 out.append(
-                    f'  <programme channel="ytch.{n}" start="{ts(start)}" stop="{ts(stop)}">'
+                    f'  <programme channel="{p}.{n}" start="{ts(start)}" stop="{ts(stop)}">'
                     f'<title>{esc(title)}</title>'
                     + (f'<sub-title>{esc(author)}</sub-title>' if author else "")
-                    + f'<desc>{esc(desc)}</desc><category>{cat}</category>'
-                    f'<icon src="https://i.ytimg.com/vi/{e["id"]}/hqdefault.jpg"/></programme>')
+                    + f'<desc>{esc(desc)}</desc>'
+                    + (f'<date>{year}</date>' if year else "")
+                    + f'<category>{cat}</category><icon src="https://i.ytimg.com/vi/{e["id"]}/hqdefault.jpg"/></programme>')
+            if sch.fills_guide:
+                continue
             # YTCH only publishes ~2 h ahead. Fill the rest of the day with
             # placeholder blocks so the guide never looks empty between refreshes.
             last = self.schedule.to_wall(entries[-1]["start"] + entries[-1]["duration"]) \
@@ -1179,7 +1399,7 @@ class Manager:
             horizon = time.time() + EPG_FILL_HOURS * 3600
             while last < horizon:
                 nxt = (int(last) // 3600 + 1) * 3600
-                out.append(f'  <programme channel="ytch.{n}" start="{ts(last)}" stop="{ts(nxt)}">'
+                out.append(f'  <programme channel="{p}.{n}" start="{ts(last)}" stop="{ts(nxt)}">'
                            f'<title>More {cat}</title><desc>Schedule not published yet.</desc>'
                            f'<category>{cat}</category></programme>')
                 last = nxt
