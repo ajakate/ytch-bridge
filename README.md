@@ -83,6 +83,7 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 | `WARM_MODE` | `nearby` | `nearby`, `all` or `none` (see below) |
 | `WARM_RADIUS` | `2` | How many channels either side of a watched channel to pre-resolve |
 | `WARM_RECENT_HOURS` | `3` | How long a watched channel counts as "recent" for warming |
+| `WARM_NICE` / `NEXT_NICE` | `15` / `5` | CPU priority of background warming / of the next-video lookup on a watched channel (0 = normal, 19 = lowest) |
 | `IDLE_GRACE_SECONDS` | `90` | How long a channel keeps running after the last viewer leaves, so flipping back is instant |
 | `MAX_IDLE_CHANNELS` | `2` | How many channels with no viewers may keep running at once. Older ones stop right away, so channel surfing doesn't pile up streams |
 | `BURST_SECONDS` | `4` | Seconds of video sent as fast as possible on tune-in, to fill the player's buffer |
@@ -97,7 +98,9 @@ Clients (Google TV, Roku, web) get a standard H.264 + AAC stream, so Jellyfin on
 Getting a stream URL from YouTube takes about 2–4 seconds. That's most of the tune-in time. Cached URLs stay valid for hours, so a cached channel starts in about 1 second.
 
 - `nearby` (default): every 45 s, the bridge resolves "now playing" for any channel you're watching or watched in the last 3 hours, plus 2 channels either side. Flipping up and down is usually instant.
-- `all`: does the same for every channel. Every channel tunes fast, at the cost of roughly 4–5 YouTube lookups a minute around the clock. That's the kind of traffic that can get a home IP rate-limited, so try `nearby` first.
+- `all`: does the same for every channel. Every channel tunes fast once warmed, but it means near-constant YouTube lookups. Each lookup runs yt-dlp's JavaScript challenge solver, which is real CPU work: on a 2-core CPU (like an i3-6100T) this competes with the streams you're watching, and constant lookups can also get a home IP rate-limited. Use `nearby` on small machines.
+
+Background lookups run one at a time at low CPU priority (`WARM_NICE`, default 15), so they yield to ffmpeg and Jellyfin.
 - `none`: only resolves on tune-in.
 
 For each warmed channel, both the video on now and the one on next are resolved, so a warmed channel stays fast across video changes. While you watch a channel, its next two videos are always resolved ahead of time, so moving from one video to the next has no lookup delay.
@@ -116,7 +119,7 @@ If the stream fails, switch back to `libx264`.
 
 ## Checking on it
 
-`http://<server-ip>:8089/status` shows active channels, viewer counts, what's playing, cache hits and misses, and which channels are being warmed.
+`http://<server-ip>:8089/status` shows active channels, viewer counts, what's playing, cache hits and misses, which channels are being warmed, and the system load. The `first video sent … after tune-in` log line also shows the load: if it's above the number of CPUs, the machine is overloaded and everything will start slowly.
 
 ## Troubleshooting
 

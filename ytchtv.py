@@ -87,6 +87,8 @@ WARM_RECENT_HOURS = float(_env("WARM_RECENT_HOURS", "3"))
 IDLE_GRACE = int(_env("IDLE_GRACE_SECONDS", "90"))
 MAX_IDLE_CHANNELS = int(_env("MAX_IDLE_CHANNELS", "2"))
 AUTO_UPDATE = _env("AUTO_UPDATE", "1") == "1"
+WARM_NICE = int(_env("WARM_NICE", "15"))   # CPU priority of background warming (19 = lowest)
+NEXT_NICE = int(_env("NEXT_NICE", "5"))    # ... of the next-video lookup on a watched channel
 EPG_FILL_HOURS = float(_env("EPG_FILL_HOURS", "12"))
 FONT = _env("SLATE_FONT", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 
@@ -306,6 +308,21 @@ class ResolveError(Exception):
     pass
 
 
+def _lower_priority(nice):
+    """Lower this thread's CPU priority (Linux: per thread; children inherit it)."""
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), nice)
+    except (AttributeError, OSError):
+        pass
+
+
+def _load():
+    try:
+        return f"load {os.getloadavg()[0]:.1f}/{os.cpu_count()} cpus"
+    except OSError:
+        return "load n/a"
+
+
 _PERMANENT = ("private video", "video unavailable", "has been removed", "not available in your country",
               "confirm your age", "members-only", "join this channel", "premieres in",
               "live event will begin", "copyright")
@@ -345,7 +362,7 @@ class Resolver:
         self.inflight = {}    # vid -> threading.Event
         self.failed = {}      # vid -> retry_after
         self.errors = {}      # vid -> message
-        self.sem = threading.Semaphore(2)     # background warming: be gentle with YouTube
+        self.sem = threading.Semaphore(1)     # background warming: one at a time
         self.fg_sem = threading.Semaphore(3)  # viewers waiting: separate, so they never queue behind warming
         self.ydl_pool = {}
         self.stats = {"hits": 0, "misses": 0, "failures": 0}
@@ -843,8 +860,12 @@ class Manager:
         self.lock = threading.Lock()
         self.sessions = {}
         self.recent = {}   # num -> last tuned time
-        self.warm_pool = ThreadPoolExecutor(max_workers=2)   # background warming
-        self.next_pool = ThreadPoolExecutor(max_workers=2)   # next video on watched channels
+        # Background lookups run at low CPU priority (yt-dlp's JavaScript solver
+        # inherits it), so they never slow down a stream someone is watching.
+        self.warm_pool = ThreadPoolExecutor(max_workers=1, initializer=_lower_priority,
+                                            initargs=(WARM_NICE,))
+        self.next_pool = ThreadPoolExecutor(max_workers=1, initializer=_lower_priority,
+                                            initargs=(NEXT_NICE,))
         self.warm_pending = set()
 
     def tune(self, num):
@@ -1041,6 +1062,7 @@ class Manager:
             "schedule_age_s": round(time.time() - self.schedule.last_fetch) if self.schedule.last_fetch else None,
             "clock_offset_s": round(self.schedule.time_offset, 1),
             "encoder": ENCODER,
+            "load": _load(),
             "yt_dlp": yt_dlp.version.__version__,
             "resolver": dict(self.resolver.stats, cached=len(self.resolver.cache),
                              failed=len(self.resolver.failed)),
@@ -1137,8 +1159,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 if first:
                     first = False
-                    log.info("ch%d: first video sent %.1fs after tune-in", num,
-                             time.time() - t_connect)
+                    log.info("ch%d: first video sent %.1fs after tune-in (%s)", num,
+                             time.time() - t_connect, _load())
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
