@@ -306,6 +306,38 @@ class ResolveError(Exception):
     pass
 
 
+_PERMANENT = ("private video", "video unavailable", "has been removed", "not available in your country",
+              "confirm your age", "members-only", "join this channel", "premieres in",
+              "live event will begin", "copyright")
+
+
+class _YtdlpLogger:
+    """Keep yt-dlp's own messages out of the log; we log a short version."""
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        log.debug("yt-dlp: %s", msg)
+
+    def error(self, msg):
+        log.debug("yt-dlp: %s", msg)
+
+
+def _permanent(err):
+    """Errors no other YouTube client will get around."""
+    text = str(err).lower()
+    return any(p in text for p in _PERMANENT)
+
+
+def _short(err):
+    text = str(err).splitlines()[0] if str(err) else type(err).__name__
+    text = re.sub(r"^ERROR: \[youtube\] [\w-]+: ", "", text)
+    return re.sub(r"https?://\S+", "<url>", text).split(". Use --cookies")[0][:160]
+
+
 class Resolver:
     def __init__(self):
         self.lock = threading.Lock()
@@ -314,6 +346,7 @@ class Resolver:
         self.failed = {}      # vid -> retry_after
         self.errors = {}      # vid -> message
         self.sem = threading.Semaphore(2)  # be gentle with YouTube
+        self.ydl_pool = {}
         self.stats = {"hits": 0, "misses": 0, "failures": 0}
 
     @staticmethod
@@ -365,7 +398,15 @@ class Resolver:
                 self.stats["misses"] += 1
                 t0 = time.time()
                 with self.sem:
-                    inputs = self._extract(vid, client)
+                    try:
+                        inputs = self._extract(vid, client)
+                    except Exception as first:  # noqa: BLE001
+                        if client or not YT_FALLBACK_CLIENT or _permanent(first):
+                            raise
+                        log.info("lookup of %s failed (%s), trying client %s", vid,
+                                 _short(first), YT_FALLBACK_CLIENT)
+                        client = YT_FALLBACK_CLIENT
+                        inputs = self._extract(vid, client)
                 exp = min(self._expiry(i["url"]) for i in inputs)
                 with self.lock:
                     self.cache[vid] = (exp, inputs)
@@ -374,7 +415,7 @@ class Resolver:
                          f" (client {client})" if client else "")
                 return inputs
             except Exception as e:  # noqa: BLE001
-                msg = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+                msg = _short(e)
                 with self.lock:
                     self.failed[vid] = time.time() + 3600
                     self.errors[vid] = msg
@@ -399,7 +440,21 @@ class Resolver:
                 del self.failed[k]
                 self.errors.pop(k, None)
 
-    def _extract(self, vid, client=None):
+    def _borrow(self, client):
+        """Reuse YoutubeDL objects: they keep YouTube's player code and solved
+        challenges in memory, which makes repeat lookups much faster."""
+        key = client or ""
+        with self.lock:
+            pool = self.ydl_pool.setdefault(key, [])
+            if pool:
+                return pool.pop()
+        return yt_dlp.YoutubeDL(self._opts(client))
+
+    def _give_back(self, client, ydl):
+        with self.lock:
+            self.ydl_pool.setdefault(client or "", []).append(ydl)
+
+    def _opts(self, client):
         opts = {
             "quiet": True,
             "no_warnings": True,
@@ -411,11 +466,28 @@ class Resolver:
         }
         if YT_COOKIES:
             opts["cookiefile"] = YT_COOKIES
+        opts["logger"] = _YtdlpLogger()
+        yt_args = {}
         clients = client or YT_PLAYER_CLIENT
         if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients.split(",")}}
-        with yt_dlp.YoutubeDL(opts) as ydl:
+            yt_args["player_client"] = clients.split(",")
+        if not client:
+            # The primary lookup only needs DASH formats; skipping the HLS
+            # manifests saves a request or two. The fallback client keeps HLS.
+            yt_args["skip"] = ["hls", "translated_subs"]
+        opts["extractor_args"] = {"youtube": yt_args}
+        return opts
+
+    def _extract(self, vid, client=None):
+        ydl = self._borrow(client)
+        try:
             info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+        except Exception:
+            ydl = None            # don't reuse an instance that just failed
+            raise
+        finally:
+            if ydl is not None:
+                self._give_back(client, ydl)
         if info.get("is_live"):
             raise ResolveError("live streams are not supported")
         fmts = info.get("requested_formats") or [info]
@@ -484,7 +556,8 @@ def build_video_cmd(inputs, start_at, ts_offset, duration, burst=0.0):
                     "-reconnect_delay_max", "4"]
         # Burst only on tune-in so the player fills its buffer fast; later
         # segments run at real time so we stay in step with YTCH's schedule.
-        cmd += ["-readrate", "1", "-readrate_initial_burst", f"{burst:g}"]
+        cmd += ["-readrate", "1", "-readrate_initial_burst", f"{burst:g}",
+                "-probesize", "1000000", "-analyzeduration", "1000000"]
         if start_at > 0:
             cmd += ["-ss", f"{start_at:.2f}"]
         cmd += ["-i", url]
@@ -844,8 +917,9 @@ class Manager:
                 self.resolver.prune()
                 t = self.schedule.now()
                 for n in self.warm_targets():
-                    e = self.schedule.current(n, t)
-                    if e:
+                    upcoming = [e for e in self.schedule.entries(n)
+                                if e["start"] + e["duration"] > t][:2]
+                    for e in upcoming:   # what's on now, and what's on next
                         self.warm_async(e["id"], e["start"] + e["duration"] - t)
             except Exception as e:  # noqa: BLE001
                 log.warning("warm loop: %s", e)

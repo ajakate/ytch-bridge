@@ -100,7 +100,9 @@ Getting a stream URL from YouTube takes about 2–4 seconds. That's most of the 
 - `all`: does the same for every channel. Every channel tunes fast, at the cost of roughly 4–5 YouTube lookups a minute around the clock. That's the kind of traffic that can get a home IP rate-limited, so try `nearby` first.
 - `none`: only resolves on tune-in.
 
-While you watch a channel, the next two videos are always resolved ahead of time, so moving from one video to the next has no lookup delay.
+For each warmed channel, both the video on now and the one on next are resolved, so a warmed channel stays fast across video changes. While you watch a channel, its next two videos are always resolved ahead of time, so moving from one video to the next has no lookup delay.
+
+If a lookup fails for a reason another YouTube client might get around (for example "Requested format is not available"), it is retried once with `YTDLP_FALLBACK_CLIENT`. Private and removed videos are skipped right away.
 
 ### Using Quick Sync (ENCODER=vaapi)
 
