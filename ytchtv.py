@@ -688,6 +688,31 @@ def build_slate_cmd(text, ts_offset, duration):
 # --------------------------------------------------------------------------
 
 
+VIDEO_PID = 0x100   # ffmpeg's mpegts muxer gives the first (video) stream this PID
+
+
+def clean_start(data):
+    """Trim recent MPEG-TS data so it starts at the stream headers (PAT/PMT)
+    just before the earliest video keyframe. Joining mid-GOP would leave the
+    player waiting for the next keyframe. Returns data unchanged if none found."""
+    n = len(data) // TS_PACKET
+    last_pat = None
+    for i in range(n):
+        o = i * TS_PACKET
+        if data[o] != 0x47:
+            return data            # not aligned (shouldn't happen): don't touch it
+        pid = ((data[o + 1] & 0x1F) << 8) | data[o + 2]
+        if pid == 0:
+            last_pat = o
+            continue
+        if pid != VIDEO_PID or last_pat is None or not data[o + 1] & 0x40:
+            continue                # only the first packet of a video frame
+        has_af = (data[o + 3] >> 4) & 0x2
+        if has_af and data[o + 4] > 0 and data[o + 5] & 0x40:   # random access indicator
+            return data[last_pat:]
+    return data
+
+
 class Client:
     def __init__(self):
         self.q = queue.Queue(maxsize=CLIENT_QUEUE)
@@ -722,8 +747,10 @@ class Session(threading.Thread):
         with self.lock:
             if self.ring:
                 # Hand over the recent buffer as one piece (it can be hundreds
-                # of tiny reads, which would overflow a fresh viewer's queue).
-                c.q.put_nowait(b"".join(self.ring))
+                # of tiny reads, which would overflow a fresh viewer's queue),
+                # starting cleanly at a keyframe so the player can show a
+                # picture straight away.
+                c.q.put_nowait(clean_start(b"".join(self.ring)))
             self.clients.add(c)
         return c
 
