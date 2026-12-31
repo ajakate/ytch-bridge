@@ -687,6 +687,7 @@ class Session(threading.Thread):
         self.bytes_out = 0
         self.seg_bytes = 0
         self.seg_failed_early = False
+        self.t0 = None            # when this channel's first video bytes went out
 
     # ---- viewers ----
     def subscribe(self):
@@ -735,6 +736,8 @@ class Session(threading.Thread):
                     self.clients.discard(c)
                     log.warning("ch%d: dropping a client that fell too far behind", self.num)
         self.bytes_out += len(chunk)
+        if self.t0 is None:
+            self.t0 = time.time()
 
     # ---- schedule walking ----
     def _plan(self):
@@ -776,7 +779,6 @@ class Session(threading.Thread):
     def run(self):
         log.info("ch%d: session started", self.num)
         ts_offset = 0.0
-        burst = BURST
         try:
             while not self.stop_evt.is_set() and not self._idle_expired():
                 plan = self._plan()
@@ -797,15 +799,23 @@ class Session(threading.Thread):
                 self.played.add(e["start"])
                 self.now_playing = {"id": e["id"], "start_at": round(start_at, 1),
                                     "duration": e["duration"]}
-                log.info("ch%d: playing %s from %.0fs", self.num, e["id"], start_at)
+                # Keep the viewer's player about BURST seconds ahead. Each new
+                # video takes a moment to open, which eats into that buffer; a
+                # short catch-up burst refills it so it never runs dry (which
+                # shows up as a freeze when one video changes to the next).
+                if self.t0 is None:
+                    burst, lead = BURST, 0.0
+                else:
+                    lead = ts_offset - (time.time() - self.t0)
+                    burst = max(0.0, min(BURST + 2.0, BURST - lead))
+                log.info("ch%d: playing %s from %.0fs%s", self.num, e["id"], start_at,
+                         f" (buffer {lead:.1f}s)" if self.t0 is not None else "")
                 prefetch_at = time.time() + max(0.0, remaining - 90)
                 threading.Timer(max(0.0, prefetch_at - time.time()),
                                 self._prefetch_next, args=(e["start"],)).start()
                 emitted = self._run_ffmpeg(
                     build_video_cmd(inputs, start_at, ts_offset, remaining, burst), remaining, ts_offset,
                     burst)
-                if self.seg_bytes:
-                    burst = 0.0
                 if self.seg_failed_early and not self.stop_evt.is_set() \
                         and not self._idle_expired():
                     # Died almost immediately: YouTube refused the link (often 403).
